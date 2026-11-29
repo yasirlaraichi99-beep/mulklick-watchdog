@@ -383,10 +383,10 @@ test('plusieurs pannes le même jour : chacune avec son, jamais de plafond ni de
 
 test('un seul message URGENT après un IMPORTANT : le risque devenu panne, puis plus rien', async () => {
   const s = await simulate({
-    start: T0, runs: 60,
+    start: T0, runs: 40, // 6 h 40 : avant le premier rappel (6 h après l’URGENT)
     site: (i) => (i < 10 ? disk(70) : i < 20 ? disk(95) : i < 30 ? disk(90) : disk(95)),
   });
-  assert.equal(s.sent.length, 2, 'ouverture IMPORTANT puis UN message URGENT, rien ensuite (ni retombée, ni nouvelle montée)');
+  assert.equal(s.sent.length, 2, 'ouverture IMPORTANT puis UN message URGENT, rien ensuite avant le rappel de 6 h (ni retombée, ni nouvelle montée)');
   assert.equal(s.sent[0].silent, true);
   assert.match(s.sent[0].text, /^🟠 IMPORTANT — Disque/);
   assert.equal(s.sent[1].silent, false);
@@ -485,9 +485,9 @@ test('BANC — panne de 2 h : 1 sonore (ouverture) + 1 silencieux (clôture)', a
   assert.match(s.silent[0].text, /^🟢 RÉSOLU — .* : 2 h \(/);
 });
 
-test('BANC — panne de 14 h : aucune répétition, 1 sonore + 1 silencieux', async () => {
+test('BANC — panne de 14 h : 2 sonores (ouverture + rappel à 6 h, rien à 12 h) + 1 silencieux', async () => {
   const s = await simulate({ start: T0, runs: 100, site: (i) => (i >= 2 && i < 86 ? DOWN : {}) });
-  assert.equal(s.sound.length, 1);
+  assert.equal(s.sound.length, 2);
   assert.equal(s.silent.length, 1);
   assert.match(s.silent[0].text, /^🟢 RÉSOLU — .* : 14 h \(/);
 });
@@ -498,15 +498,15 @@ test('BANC — panne en yo-yo pendant 3 h (KO/OK à chaque passage) : 1 sonore +
   assert.equal(s.silent.length, 1);
 });
 
-test('BANC — yo-yo KO, OK, OK pendant 24 h : 1 sonore + 1 silencieux (et non 48 + 48)', async () => {
+test('BANC — yo-yo KO, OK, OK pendant 24 h : 2 sonores (ouverture + rappel de 6 h) + 1 silencieux (et non 48 + 48)', async () => {
   const s = await simulate({ start: T0, runs: 144 + 7, site: (i) => (i < 144 && i % 3 === 0 ? DOWN : {}) });
-  assert.equal(s.sound.length, 1);
+  assert.equal(s.sound.length, 2);
   assert.equal(s.silent.length, 1);
 });
 
-test('BANC — yo-yo page vide un passage sur trois pendant 24 h : 1 sonore + 1 silencieux', async () => {
+test('BANC — yo-yo page vide un passage sur trois pendant 24 h : 2 sonores (ouverture + rappel de 6 h) + 1 silencieux', async () => {
   const s = await simulate({ start: T0, runs: 144 + 7, site: (i) => (i < 144 && i % 3 === 0 ? { pageHtml: EMPTY_HTML } : {}) });
-  assert.equal(s.sound.length, 1);
+  assert.equal(s.sound.length, 2);
   assert.equal(s.silent.length, 1);
 });
 
@@ -549,7 +549,7 @@ test('BANC — disque qui monte de 50 à 92 % en 3 semaines : AUCUN message sono
   assert.equal(s.silent.length, 1);
 });
 
-test('BANC — disque qui atteint 95 % (lecture seule) : 1 silencieux (risque) puis 1 sonore (panne), rien d’autre', async () => {
+test('BANC — disque qui atteint 95 % (lecture seule) : 1 silencieux (risque) puis 1 sonore (panne), puis son rappel de 6 h, rien d’autre', async () => {
   const runs = 21 * 144;
   const s = await simulate({
     start: TUE_17_MIDNIGHT_CH, runs,
@@ -560,9 +560,11 @@ test('BANC — disque qui atteint 95 % (lecture seule) : 1 silencieux (risque) p
       return { healthBody: { ...HEALTH_OK, disk_level: lvl, disk_pct: pct } };
     },
   });
-  assert.equal(s.sent.length, 2);
+  assert.equal(s.sent.length, 3);
   assert.equal(s.sent[0].silent, true);
   assert.equal(s.sent[1].silent, false);
+  assert.equal(s.sent[2].silent, false);
+  assert.match(s.sent[2].text, /TOUJOURS EN COURS depuis 16 j/, "durée depuis l’ouverture de l’incident (IMPORTANT puis URGENT)");
 });
 
 test('format : tout message d’incident tient en 3 lignes au plus', async () => {
@@ -880,4 +882,53 @@ test('BOÎTE — journaux publics : ni jeton, ni texte d’alerte, ni corps de r
       assert.ok(!all.includes(interdit), `fuite dans le journal : ${interdit}`);
     }
   }
+});
+
+// ───────────────────────────── rappel d’une panne URGENT (29.11.2026) ─────────────────────────────
+
+test('BANC — panne de 35 h : 1 URGENT, rappel à 6 h, rappel à 30 h (avec son), puis UN seul RÉSOLU avec durée et cause', async () => {
+  // Panne du passage 6 (T0 + 1 h) à T0 + 36 h ; retour à la normale ; clôture après 1 h d’OK continu.
+  const s = await simulate({ start: T0, runs: 40 * 6, site: (i) => (i >= 6 && i < 6 + 35 * 6 ? DOWN : {}) });
+  const open = T0 + 6 * 10 * MIN;
+  assert.equal(s.sound.length, 3, 'ouverture + 2 rappels, tous avec son');
+  assert.match(s.sound[0].text, /^🔴 URGENT — Base de données/);
+  assert.equal(s.sound[0].t, open);
+  assert.match(s.sound[1].text, /^🔴 URGENT — TOUJOURS EN COURS depuis 6 h : Base de données/);
+  assert.equal(s.sound[1].t, open + 6 * H, 'premier rappel 6 h après le message d’ouverture');
+  assert.match(s.sound[2].text, /^🔴 URGENT — TOUJOURS EN COURS depuis 30 h : Base de données/);
+  assert.equal(s.sound[2].t, open + 30 * H, 'puis un rappel toutes les 24 h');
+  for (const m of s.sound) assert.ok(lines(m.text) <= 3, m.text);
+  assert.equal(s.silent.length, 1, 'le RÉSOLU est la seule clôture');
+  assert.match(s.silent[0].text, /^🟢 RÉSOLU — Base de données \/ API santé : 35 h \(/);
+  assert.match(s.silent[0].text, /Cause : /);
+  assert.equal(s.sent.length, 4);
+});
+
+test('rappel : jamais pour un incident IMPORTANT, même ouvert plusieurs jours', async () => {
+  const s = await simulate({ start: T0, runs: 3 * 144, site: () => ({ pageHtml: PARTIAL_HTML }) });
+  assert.equal(s.sound.length, 0);
+  assert.equal(s.sent.length, 1);
+});
+
+test('rappel : après un long arrêt du relais, un seul rappel par passage (pas de rafale) ; le délai repart du rappel', async () => {
+  const r1 = await run(DOWN);
+  assert.equal(r1.calls.telegram.length, 1);
+  const sonores = (r) => r.calls.telegram.filter((m) => !m.silent); // le « n’a pas tourné » est silencieux
+  const r2 = await run(DOWN, { prevState: r1.state, nowMs: T0 + 50 * H });
+  assert.equal(sonores(r2).length, 1);
+  assert.match(sonores(r2)[0].text, /TOUJOURS EN COURS/);
+  const r3 = await run(DOWN, { prevState: r2.state, nowMs: T0 + 50 * H + 10 * MIN });
+  assert.equal(r3.calls.telegram.length, 0);
+  const r4 = await run(DOWN, { prevState: r3.state, nowMs: T0 + 74 * H + 10 * MIN });
+  assert.equal(sonores(r4).length, 1, 'puis 24 h plus tard');
+});
+
+test('rappel : un rappel non parti n’avance pas l’état (il repart au passage suivant)', async () => {
+  const r1 = await run(DOWN);
+  const r2 = await run({ ...DOWN, telegramFails: true }, { prevState: r1.state, nowMs: T0 + 6 * H });
+  assert.equal(r2.exitCode, 1);
+  const r3 = await run(DOWN, { prevState: r2.state, nowMs: T0 + 6 * H + 10 * MIN });
+  const sonores = r3.calls.telegram.filter((m) => !m.silent);
+  assert.equal(sonores.length, 1);
+  assert.match(sonores[0].text, /TOUJOURS EN COURS/);
 });
