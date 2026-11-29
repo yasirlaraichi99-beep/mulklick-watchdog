@@ -25,7 +25,9 @@
 //   - Fin : UN message 🟢 RÉSOLU sans son (titre, durée, début → fin, cause = dernier symptôme mesuré),
 //     après un retour à la normale continu d'1 h (anti yo-yo).
 //   - Un problème qui revient APRÈS son « résolu » est un nouvel incident : ouverture normale.
-//   - Interdits : rappel, « toujours en cours », aggravation, amélioration, « REGROUPÉ », plafond de
+//   - Exception du 29.11.2026 : une panne URGENT encore ouverte est rappelée AVEC son 6 h après son message
+//     d'ouverture, puis toutes les 24 h (« TOUJOURS EN COURS depuis … »). Aucun rappel IMPORTANT.
+//   - Interdits : autre rappel, aggravation, amélioration, « REGROUPÉ », plafond de
 //     sons, résumé, digest, message de test.
 //   - Regroupement : les symptômes d'une même cause donnent UN message (base injoignable + page vide).
 //   - Son : seulement une panne en cours (page, API, base). Tout le reste est un risque : sans son.
@@ -80,6 +82,12 @@ export const CONFIG = {
   resolveAfterOkMs: HOUR, // clôture après 1 h de retour à la normale continu (pas de yo-yo)
   runEveryMs: 10 * MIN,
   gapImportantMs: 2 * HOUR, // watchdog arrêté plus de 2 h : message IMPORTANT à la reprise
+
+  // ── Rappel d'une panne URGENTE en cours (29.11.2026, après la panne de 35 h sans rappel) ──
+  // 1er rappel (avec son) 6 h après le message d'ouverture, puis un toutes les 24 h tant que
+  // l'incident reste ouvert. Jamais pour un incident IMPORTANT. Seule clôture : le « RÉSOLU » unique.
+  renotifyFirstMs: 6 * HOUR,
+  renotifyEveryMs: 24 * HOUR,
 
   // ── Disque ──
   diskWarnPct: 65, // seuil « avertissement » calculé côté site (/api/health)
@@ -478,6 +486,12 @@ function incidentText(inc, since) {
   return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${ACTIONS[inc.key]}`].join('\n');
 }
 
+/** Rappel d'une panne URGENT toujours ouverte : même gabarit de 3 lignes que l'ouverture. */
+function rappelText(inc, since, nowMs) {
+  const head = `${ICON.urgent} ${LEVEL.urgent} — TOUJOURS EN COURS depuis ${fmtDuration(nowMs - since)} : ${inc.what}`;
+  return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${ACTIONS[inc.key]}`].join('\n');
+}
+
 /** Message de fin : durée, début → fin, cause = dernier symptôme mesuré (jamais une supposition). */
 function closeText(key, okSince, openedAt, symptom) {
   const cause = typeof symptom === 'string' && symptom ? symptom.replace(/[.\s]+$/, '') : 'non identifiée par la surveillance';
@@ -544,7 +558,7 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
       if (pend.seen < (inc.confirm ? cfg.confirmRuns : 1)) continue;
       const record = {
         level: inc.level, panne: inc.panne, openedAt: pend.first, notifiedAt: nowMs, okSince: null,
-        symptom: inc.symptom ?? null, pct: inc.pct,
+        symptom: inc.symptom ?? null, pct: inc.pct, reminders: 0,
       };
       msgs.push({
         text: incidentText(inc, pend.first), sound: inc.level === 'urgent', panne: inc.panne, key: inc.key,
@@ -562,8 +576,19 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
     if (inc.level === 'urgent' && prev.level !== 'urgent') {
       msgs.push({
         text: incidentText(inc, prev.openedAt), sound: true, panne: inc.panne, key: inc.key,
-        commit: (st) => Object.assign(st.incidents[inc.key], { level: 'urgent', notifiedAt: nowMs }),
+        commit: (st) => Object.assign(st.incidents[inc.key], { level: 'urgent', notifiedAt: nowMs, reminders: 0 }),
       });
+    } else if (inc.level === 'urgent' && prev.level === 'urgent') {
+      // Rappel : 6 h après le dernier message (ouverture), puis toutes les 24 h. Un seul par passage,
+      // même après un long arrêt du relais. Pas de plafond de sons dans ce dépôt : rien ne le mange.
+      const n = typeof prev.reminders === 'number' ? prev.reminders : 0;
+      const due = (prev.notifiedAt ?? prev.openedAt) + (n === 0 ? cfg.renotifyFirstMs : cfg.renotifyEveryMs);
+      if (nowMs >= due) {
+        msgs.push({
+          text: rappelText(inc, prev.openedAt, nowMs), sound: true, panne: inc.panne, key: inc.key,
+          commit: (st) => Object.assign(st.incidents[inc.key], { notifiedAt: nowMs, reminders: n + 1 }),
+        });
+      }
     }
   }
   for (const key of Object.keys(s.pending)) if (!current.has(key) && !unmeasured.has(key)) delete s.pending[key];

@@ -82,7 +82,10 @@ message « résolu » avec la durée et la cause. Jamais de répétition. »
 - **Aucun message quand tout va bien.** Pas de résumé ici : le bilan du lundi 7 h est celui du cockpit.
 - **Un incident = un message d'ouverture** (3 lignes : ce qui se passe, gravité + « Depuis … UTC »,
   action exacte). Une cause = un incident : base injoignable et page vide forment un seul message.
-- **Jamais de répétition** : ni rappel, ni « toujours en cours », ni aggravation, ni amélioration, ni
+- **Rappel d’une panne URGENT (29.11.2026)** : tant qu’une panne URGENT reste ouverte, rappel **avec son**
+  6 h après le message d’ouverture (« TOUJOURS EN COURS depuis 6 h »), puis toutes les 24 h. Jamais de
+  rappel pour un IMPORTANT. Le RÉSOLU unique reste la seule clôture.
+- **Pas d’autre répétition** : ni aggravation, ni amélioration, ni
   message « regroupé », ni plafond de sons, ni message de test. Seule exception : un risque IMPORTANT
   qui devient une vraie panne donne **un** message URGENT.
 - **RÉSOLU** : deux lignes, `🟢 RÉSOLU — <titre> : <durée> (JJ.MM HH:MM → JJ.MM HH:MM UTC).` puis
