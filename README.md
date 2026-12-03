@@ -57,6 +57,15 @@ que le relais relève à chaque passage :
 - **Limite connue** : si le relais lui-même s'arrête, la boîte n'est plus relevée ; l'alerte
   « secours absent » du cockpit ne part alors que par son bot direct.
 
+## MAKLOR (ajout du 03.12.2026)
+
+Le contrôle **M** surveille aussi MAKLOR, avec le même canal Telegram et la même règle (un message URGENT avec son
+par panne, un RÉSOLU après 1 h de retour à la normale). GET anonymes seulement, aucune connexion, aucun cookie :
+`https://www.maklor.ch/` (page de connexion, 200), `https://api.maklor.ch/api/v1/health` (`{"status":"ok"}`),
+`https://www.maklor.ch/dashboard` (sans session : 307 vers la connexion, c'est normal ; 200 accepté aussi).
+Chaque cible a 3 essais espacés de 20 s ; le passage est celui du relais (toutes les 10 min). Contrôlé dans tous les
+cas, y compris quand le cockpit Mulklick est vivant (il ne surveille pas MAKLOR). Aucun secret nouveau.
+
 ## Contrôles
 
 | | Contrôle | Ce qui est mesuré |

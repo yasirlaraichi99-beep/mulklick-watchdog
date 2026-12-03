@@ -64,6 +64,17 @@ function fakeNet(site) {
       assert.ok(u.searchParams.get('wd'), 'paramètre anti-cache attendu sur la page');
       return textRes(site.pageStatus ?? 200, site.pageHtml ?? HEALTHY_HTML);
     }
+    if (u.hostname === 'www.maklor.ch' || u.hostname === 'api.maklor.ch') {
+      calls.maklor = (calls.maklor ?? 0) + 1;
+      calls.maklorUrls = [...(calls.maklorUrls ?? []), `${u.hostname}${u.pathname}`];
+      assert.ok(u.searchParams.get('wd'), 'paramètre anti-cache attendu sur MAKLOR');
+      assert.ok(!(init.headers && (init.headers.cookie || init.headers.authorization)), 'aucun cookie ni jeton vers MAKLOR');
+      const m = site.maklor ?? {};
+      if (m.throws) throw Object.assign(new Error('x'), { name: 'TimeoutError' });
+      if (u.hostname === 'api.maklor.ch') return jsonRes(m.apiStatus ?? 200, m.apiBody ?? { status: 'ok' });
+      if (u.pathname === '/dashboard') return textRes(m.dashStatus ?? 307, '');
+      return textRes(m.pageStatus ?? 200, m.pageHtml ?? `<html>${' '.repeat(2_000)}</html>`);
+    }
     if (u.hostname === 'cockpit.example' && u.pathname === '/health') {
       calls.principal = (calls.principal ?? 0) + 1;
       calls.principalSecours = u.searchParams.get('secours');
@@ -931,4 +942,54 @@ test('rappel : un rappel non parti n’avance pas l’état (il repart au passag
   const sonores = r3.calls.telegram.filter((m) => !m.silent);
   assert.equal(sonores.length, 1);
   assert.match(sonores[0].text, /TOUJOURS EN COURS/);
+});
+
+// ───────────────────────────── MAKLOR (03.12.2026) ─────────────────────────────
+
+test('MAKLOR : tout va bien (200, {status:ok}, /dashboard 307) : aucun message, GET anonymes sur 3 cibles', async () => {
+  const r = await run({});
+  assert.equal(r.byId.M.status, 'ok');
+  assert.equal(r.calls.telegram.length, 0);
+  assert.deepEqual([...r.calls.maklorUrls].sort(), ['api.maklor.ch/api/v1/health', 'www.maklor.ch/', 'www.maklor.ch/dashboard']);
+  assert.deepEqual(r.sleeps, []);
+});
+
+test('MAKLOR : /dashboard sans session en 200 ou 307 est normal', async () => {
+  for (const dashStatus of [200, 307, 308]) {
+    const r = await run({ maklor: { dashStatus } });
+    assert.equal(r.byId.M.status, 'ok', String(dashStatus));
+  }
+});
+
+test('MAKLOR : API en 503 : UN message URGENT avec son, 3 lignes, 3 essais à 20 s, mulklick.ch non touché', async () => {
+  const r = await run({ maklor: { apiStatus: 503 } });
+  assert.equal(r.byId.M.status, 'crit');
+  assert.equal(r.calls.telegram.length, 1);
+  const m = r.calls.telegram[0];
+  assert.equal(m.silent, false);
+  assert.equal(lines(m.text), 3);
+  assert.match(m.text, /^🔴 URGENT — MAKLOR ne répond plus correctement \(api : HTTP 503\)/);
+  assert.deepEqual(r.sleeps, [20_000, 20_000]);
+  assert.equal(r.byId.A.status, 'ok');
+});
+
+test('MAKLOR : API qui répond 200 sans {status:ok}, page de connexion vide, /dashboard en 500 : tous détectés', async () => {
+  assert.match((await run({ maklor: { apiBody: { status: 'degraded' } } })).byId.M.value, /api : HTTP 200 mais status=degraded/);
+  assert.match((await run({ maklor: { pageHtml: '<html></html>' } })).byId.M.value, /connexion : HTTP 200 mais page vide/);
+  assert.match((await run({ maklor: { dashStatus: 500 } })).byId.M.value, /dashboard : HTTP 500/);
+  assert.match((await run({ maklor: { throws: true } })).byId.M.value, /connexion : .*api : .*dashboard : /);
+});
+
+test('MAKLOR : panne de 3 h : 1 URGENT, 1 RÉSOLU après 1 h de retour normal, aucun message de plus', async () => {
+  const s = await simulate({ start: T0, runs: 8 * 6, site: (i) => (i >= 6 && i < 6 + 3 * 6 ? { maklor: { apiStatus: 502 } } : {}) });
+  assert.equal(s.sound.length, 1);
+  assert.match(s.sound[0].text, /^🔴 URGENT — MAKLOR/);
+  assert.equal(s.silent.length, 1);
+  assert.match(s.silent[0].text, /^🟢 RÉSOLU — MAKLOR \(www\.maklor\.ch, api\.maklor\.ch\) : /);
+});
+
+test('MAKLOR : surveillé aussi quand le cockpit est vivant (le cockpit ne le contrôle pas)', async () => {
+  const r = await run({ maklor: { apiStatus: 503 }, principal: { status: 'ok' } }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
+  assert.equal(r.byId.M.status, 'crit');
+  assert.ok(r.calls.telegram.some((m) => /MAKLOR ne répond plus/.test(m.text)));
 });
