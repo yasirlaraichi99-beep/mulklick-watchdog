@@ -116,6 +116,20 @@ export const CONFIG = {
   boiteAcquitterPath: '/health/boite/acquitter',
   boiteMaxParPassage: 5, // un afflux ne sonne pas en rafale : le reste attend le passage suivant
   boiteAncienneteMs: 30 * MIN, // message plus ancien que ça dans la boîte du cockpit : elle n'est pas relevée
+
+  // ── MAKLOR (ajout du 03.12.2026) : contrôle M, GET anonymes seulement, aucune connexion, aucun cookie ──
+  // Même canal et même règle Telegram que mulklick.ch : une panne en cours = UN message URGENT avec son,
+  // puis UN « résolu » après 1 h de retour à la normale. Un contrôle par passage de 10 min, 3 essais à 20 s.
+  // - connexion : la page d'accueil de www.maklor.ch est la page de connexion (200 attendu) ;
+  // - api       : /api/v1/health rend {"status":"ok"} ;
+  // - dashboard : /dashboard SANS session renvoie 307 vers la connexion : c'est NORMAL. 200 ou une
+  //               redirection (301/302/303/307/308) = le site répond ; 4xx/5xx ou rien = panne.
+  maklorChecks: [
+    { name: 'connexion', url: 'https://www.maklor.ch/', kind: 'page' },
+    { name: 'api', url: 'https://api.maklor.ch/api/v1/health', kind: 'api' },
+    { name: 'dashboard', url: 'https://www.maklor.ch/dashboard', kind: 'redirect' },
+  ],
+  maklorMinPageBytes: 500, // une page de connexion plus courte que ça est une page d'erreur
 };
 
 const TITLES = {
@@ -127,6 +141,7 @@ const TITLES = {
   relais: 'Contrôleur de vie du watchdog',
   principal: 'Surveillance principale (cockpit)',
   boite: 'Boîte d’alertes du cockpit',
+  maklor: 'MAKLOR (www.maklor.ch, api.maklor.ch)',
 };
 
 const ACTIONS = {
@@ -138,6 +153,7 @@ const ACTIONS = {
   relais: 'vérifier le compte du contrôleur de vie ; le watchdog, lui, continue de surveiller.',
   principal: 'Railway → service admin-backend : vérifier le dernier déploiement et ses journaux ; en attendant, ce secours fait les contrôles quand il passe.',
   boite: 'onglet Actions de mulklick-watchdog (étape « Secours ») et déploiement du cockpit sur Railway.',
+  maklor: 'ouvrir www.maklor.ch ; si la mise en ligne vient d’avoir lieu, revenir au déploiement précédent (Railway / Vercel), sinon lire les journaux du serveur.',
 };
 
 const ICON = { urgent: '🔴', important: '🟠' };
@@ -254,6 +270,48 @@ export async function checkPage({ fetchImpl, sleep, cfg = CONFIG }) {
     if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
   }
   return { id: 'B', status: 'crit', value: `page injoignable : ${last} (${cfg.healthAttempts} essais)` };
+}
+
+/**
+ * M — MAKLOR : trois GET anonymes (connexion, santé de l'API, /dashboard sans session). Chaque cible a
+ * 3 essais espacés de 20 s ; la panne est confirmée quand une cible échoue aux 3. Jamais de cookie,
+ * jamais de connexion, jamais de corps de réponse dans le journal : seulement des statuts HTTP.
+ */
+export async function checkMaklor({ fetchImpl, sleep, cfg = CONFIG }) {
+  async function une(cible) {
+    let last = '';
+    for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
+      try {
+        const sep = cible.url.includes('?') ? '&' : '?';
+        const res = await fetchWithTimeout(fetchImpl, `${cible.url}${sep}wd=${Date.now()}`, {
+          headers: { 'cache-control': 'no-cache' },
+          redirect: cible.kind === 'redirect' ? 'manual' : 'follow',
+        });
+        if (cible.kind === 'redirect') {
+          if (res.status === 200 || [301, 302, 303, 307, 308].includes(res.status)) return null;
+          last = `HTTP ${res.status}`;
+        } else if (res.status !== 200) {
+          last = `HTTP ${res.status}`;
+        } else if (cible.kind === 'api') {
+          let body = null;
+          try { body = await res.json(); } catch { body = null; }
+          if (body && body.status === 'ok') return null;
+          last = `HTTP 200 mais status=${body && 'status' in body ? String(body.status) : 'absent'}`;
+        } else {
+          const html = await res.text();
+          if (html.length >= cfg.maklorMinPageBytes) return null;
+          last = `HTTP 200 mais page vide (${html.length} octets)`;
+        }
+      } catch (e) {
+        last = errText(e);
+      }
+      if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
+    }
+    return `${cible.name} : ${last}`;
+  }
+  const pannes = (await Promise.all(cfg.maklorChecks.map(une))).filter(Boolean);
+  if (pannes.length === 0) return { id: 'M', status: 'ok', value: `${cfg.maklorChecks.length} cibles répondent` };
+  return { id: 'M', status: 'crit', value: pannes.join(' ; ') };
 }
 
 /** C — fraîcheur, à partir du JSON du contrôle A. Sauté si A n'a rien rendu. */
@@ -385,6 +443,17 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
         ? 'en attendant, le relais refait lui-même les contrôles du site.'
         : 'le relais ne les relève pas ; les contrôles du site restent faits par le cockpit.',
     });
+  }
+  // MAKLOR : une panne en cours (une cible en échec après 3 essais) = UN message URGENT avec son.
+  const m = by.M;
+  if (m && m.status === 'crit') {
+    out.push({
+      key: 'maklor', level: 'urgent', panne: true, symptom: m.value,
+      what: `MAKLOR ne répond plus correctement (${m.value}).`,
+      gravity: 'panne en cours, les utilisateurs peuvent ne plus pouvoir se connecter ni travailler.',
+    });
+  } else if (!m) {
+    unmeasured.add('maklor');
   }
   if (!a) {
     // Mode secours, cockpit vivant : les contrôles du site sont faits par le cockpit, pas ici.
@@ -864,6 +933,8 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
   } else {
     results = await runChecks({ fetchImpl, sleep, cfg });
   }
+  // MAKLOR est surveillé ici dans tous les cas : le cockpit de Mulklick ne le contrôle pas.
+  results.push(await checkMaklor({ fetchImpl, sleep, cfg }));
   for (const r of results) log(`[${r.id}] ${r.status.toUpperCase()} — ${r.value}`);
 
   const { state, messages } = planRun(prevState, results, nowMs, env, cfg);
