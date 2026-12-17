@@ -52,6 +52,12 @@ const DAY = 24 * HOUR;
 export const CONFIG = {
   siteBase: 'https://www.mulklick.ch',
   healthPath: '/api/health',
+  // 17.12.2026 : mulklick.ch est un site 100 % statique (le Worker n'a plus de base : /api/health
+  // répond 503 db_ok=false tout de suite, DATABASE_URL absente). Le contrôle A ne lit donc plus
+  // /api/health : il vérifie que le site répond (page ci-dessous) ; C (fraîcheur) et D (disque) sont
+  // sautés, faute de base à mesurer. Remettre `controleBase: true` si le site retrouve une base.
+  controleBase: false,
+  siteVivantPath: '/fr',
   pagePath: '/fr/intelligence',
   // Marqueurs relevés dans le code du site (cartes nationales de /fr/intelligence) :
   // - carte SANS donnée : « Aucune valeur actuelle », une fois par carte vide ;
@@ -183,8 +189,28 @@ function countOccurrences(haystack, needle) {
 
 // ───────────────────────────── contrôles ─────────────────────────────
 
+/** A (site statique) — la page d'accueil répond 200, 3 essais espacés. Ne rend pas de JSON : C et D sont sautés. */
+export async function checkSiteVivant({ fetchImpl, sleep, cfg = CONFIG }) {
+  const url = `${cfg.siteBase}${cfg.siteVivantPath}?wd=${Date.now()}`;
+  let last = '';
+  for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
+    try {
+      const res = await fetchWithTimeout(fetchImpl, url, { headers: { 'cache-control': 'no-cache' } });
+      if (res.status === 200) {
+        return { id: 'A', status: 'ok', value: `site statique : ${cfg.siteVivantPath} répond HTTP 200` };
+      }
+      last = `HTTP ${res.status}`;
+    } catch (e) {
+      last = errText(e);
+    }
+    if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
+  }
+  return { id: 'A', status: 'crit', value: `site injoignable : ${last} (${cfg.healthAttempts} essais à ${cfg.retryDelayMs / 1000} s)` };
+}
+
 /** A — /api/health, 3 essais espacés de 20 s. Rend aussi le JSON pour les contrôles C et D. */
 export async function checkHealth({ fetchImpl, sleep, cfg = CONFIG }) {
+  if (!cfg.controleBase) return checkSiteVivant({ fetchImpl, sleep, cfg });
   const url = `${cfg.siteBase}${cfg.healthPath}?wd=${Date.now()}`;
   let last = '';
   for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
@@ -259,6 +285,7 @@ export async function checkPage({ fetchImpl, sleep, cfg = CONFIG }) {
 /** C — fraîcheur, à partir du JSON du contrôle A. Sauté si A n'a rien rendu. */
 export function checkFreshness(healthResult, cfg = CONFIG) {
   const h = healthResult?.health;
+  if (!h && !cfg.controleBase) return { id: 'C', status: 'skip', value: 'sans objet : site statique, plus de base à mesurer' };
   if (!h) return { id: 'C', status: 'skip', value: 'non mesurable (contrôle A en échec)' };
   if (!h.latest_capture || typeof h.age_hours !== 'number') {
     return { id: 'C', status: 'warn', value: 'aucune date de capture rendue par /api/health' };
@@ -268,8 +295,9 @@ export function checkFreshness(healthResult, cfg = CONFIG) {
 }
 
 /** D — niveau du disque, à partir du JSON du contrôle A (calculé côté site). Aucun appel réseau, aucune clé. */
-export function checkDisk(healthResult) {
+export function checkDisk(healthResult, cfg = CONFIG) {
   const h = healthResult?.health;
+  if (!h && !cfg.controleBase) return { id: 'D', status: 'skip', value: 'sans objet : site statique, plus de base à mesurer' };
   if (!h) return { id: 'D', status: 'skip', value: 'non mesurable (contrôle A en échec)' };
   const level = h.disk_level;
   if (level === undefined || level === null) {
@@ -656,7 +684,7 @@ export async function runChecks({ fetchImpl, sleep, cfg = CONFIG }) {
     checkPage({ fetchImpl, sleep, cfg }),
   ]);
   const c = checkFreshness(a, cfg);
-  const d = checkDisk(a);
+  const d = checkDisk(a, cfg);
   return [a, b, c, d];
 }
 
