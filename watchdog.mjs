@@ -58,6 +58,18 @@ export const CONFIG = {
   // sautés, faute de base à mesurer. Remettre `controleBase: true` si le site retrouve une base.
   controleBase: false,
   siteVivantPath: '/fr',
+
+  // ── MAKLOR (17.12.2026) ──
+  // Le cockpit (Railway) surveillait MAKLOR, mais ce planificateur est éteint (SURVEILLANCE_SITE_ACTIVE=false,
+  // voulu depuis que mulklick.ch est statique) : plus rien ne surveillait MAKLOR. Ce secours le fait donc
+  // lui-même, à chaque passage, avec 3 essais espacés avant d'alerter. Aucun accès à la base, aucune clé.
+  controleMaklor: true,
+  maklorApiUrl: 'https://api.maklor.ch/api/v1/health', // doit répondre 200 {"status":"ok"} : URGENT sinon
+  maklorConnexionUrl: 'https://www.maklor.ch/espace/connexion', // doit répondre 200 : IMPORTANT sinon
+  maklorEspaceUrl: 'https://www.maklor.ch/espace', // doit répondre 307 vers /espace/connexion : IMPORTANT sinon
+  maklorEspaceRedirection: '/espace/connexion',
+  // Le cockpit peut être joignable avec sa surveillance éteinte VOULUE : ce n'est plus une panne (voir checkPrincipal).
+  principalDesactiveVoulu: true,
   pagePath: '/fr/intelligence',
   // Marqueurs relevés dans le code du site (cartes nationales de /fr/intelligence) :
   // - carte SANS donnée : « Aucune valeur actuelle », une fois par carte vide ;
@@ -132,6 +144,8 @@ const TITLES = {
   disque_lecture: 'Lecture du niveau du disque',
   relais: 'Contrôleur de vie du watchdog',
   principal: 'Surveillance principale (cockpit)',
+  maklor_api: 'Maklor : API',
+  maklor_connexion: 'Maklor : page de connexion des clients',
   boite: 'Boîte d’alertes du cockpit',
 };
 
@@ -142,6 +156,8 @@ const ACTIONS = {
   disque: 'libérer de la place dans la base (rétention des archives de scraping) ou agrandir le disque avant la restriction.',
   disque_lecture: 'vérifier /api/health (champs disk_level, disk_pct) et le dernier déploiement du site.',
   relais: 'vérifier le compte du contrôleur de vie ; le watchdog, lui, continue de surveiller.',
+  maklor_api: 'Railway → service maklor-backend : journaux et dernier déploiement ; ouvrir api.maklor.ch/api/v1/health. Si un déploiement vient de partir, retour arrière.',
+  maklor_connexion: 'ouvrir www.maklor.ch/espace/connexion ; tableau de bord Vercel du site Maklor (dernier déploiement, domaine) ; si un déploiement vient de partir, retour arrière.',
   principal: 'Railway → service admin-backend : vérifier le dernier déploiement et ses journaux ; en attendant, ce secours fait les contrôles quand il passe.',
   boite: 'onglet Actions de mulklick-watchdog (étape « Secours ») et déploiement du cockpit sur Railway.',
 };
@@ -311,6 +327,64 @@ export function checkDisk(healthResult, cfg = CONFIG) {
   return { id: 'D', status: 'warn', value: `niveau disque inconnu : ${level}` };
 }
 
+// ───────────────────────────── MAKLOR ─────────────────────────────
+
+/** M1 — l'API de MAKLOR : HTTP 200 ET corps {"status":"ok"}, 3 essais espacés. */
+export async function checkMaklorApi({ fetchImpl, sleep, cfg = CONFIG }) {
+  let last = '';
+  for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
+    try {
+      const res = await fetchWithTimeout(fetchImpl, cfg.maklorApiUrl, { headers: { 'cache-control': 'no-cache' } });
+      let body = null;
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+      if (res.status === 200 && body && body.status === 'ok') {
+        return { id: 'M1', status: 'ok', value: 'API MAKLOR : HTTP 200, status ok' };
+      }
+      last = res.status === 200 ? 'HTTP 200 mais réponse inattendue (status différent de ok)' : `HTTP ${res.status}`;
+    } catch (e) {
+      last = errText(e);
+    }
+    if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
+  }
+  return { id: 'M1', status: 'crit', value: `${last} (${cfg.healthAttempts} essais à ${cfg.retryDelayMs / 1000} s)` };
+}
+
+/** M2 — la page de connexion répond 200 ET /espace renvoie 307 vers elle, 3 essais espacés. */
+export async function checkMaklorConnexion({ fetchImpl, sleep, cfg = CONFIG }) {
+  let last = '';
+  for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
+    const problemes = [];
+    try {
+      const res = await fetchWithTimeout(fetchImpl, cfg.maklorConnexionUrl, { headers: { 'cache-control': 'no-cache' } });
+      if (res.status !== 200) problemes.push(`page de connexion : HTTP ${res.status} (200 attendu)`);
+    } catch (e) {
+      problemes.push(`page de connexion : ${errText(e)}`);
+    }
+    try {
+      const res = await fetchWithTimeout(fetchImpl, cfg.maklorEspaceUrl, { redirect: 'manual', headers: { 'cache-control': 'no-cache' } });
+      const loc = (res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null) || '';
+      if (res.status !== 307) problemes.push(`/espace : HTTP ${res.status} (307 attendu)`);
+      else if (!loc.includes(cfg.maklorEspaceRedirection)) problemes.push('/espace : 307 mais pas vers la connexion');
+    } catch (e) {
+      problemes.push(`/espace : ${errText(e)}`);
+    }
+    if (problemes.length === 0) {
+      return { id: 'M2', status: 'ok', value: 'connexion MAKLOR : page 200, /espace → 307 vers la connexion' };
+    }
+    last = problemes.join(' ; ');
+    if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
+  }
+  return { id: 'M2', status: 'crit', value: `${last} (${cfg.healthAttempts} essais à ${cfg.retryDelayMs / 1000} s)` };
+}
+
+export async function checkMaklor({ fetchImpl, sleep, cfg = CONFIG }) {
+  return Promise.all([checkMaklorApi({ fetchImpl, sleep, cfg }), checkMaklorConnexion({ fetchImpl, sleep, cfg })]);
+}
+
 // ───────────────────────────── état ─────────────────────────────
 
 function freshState() {
@@ -391,7 +465,7 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
 
   // Mode secours : la surveillance principale (cockpit) ne donne plus signe de vie.
   const p = by.P;
-  if (p && p.status !== 'ok') {
+  if (p && p.status !== 'ok' && p.status !== 'off') {
     out.push({
       // La surveillance est en panne, pas le site : IMPORTANT sans son. Si mulklick.ch est réellement
       // en panne, les contrôles A/B de ce secours donnent eux-mêmes l'URGENT.
@@ -404,7 +478,7 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
   // reste tel quel (le message « cockpit arrêté » suffit, pas de doublon). L'échec du bot direct du
   // cockpit (T) n'est plus un message : seulement une ligne de journal sans texte sensible.
   const k = by.K;
-  if (!p || p.status !== 'ok' || !k || k.status === 'skip') unmeasured.add('boite');
+  if (!p || (p.status !== 'ok' && p.status !== 'off') || !k || k.status === 'skip') unmeasured.add('boite');
   else if (k.status === 'crit') {
     out.push({
       key: 'boite', level: 'important', panne: false, confirm: true, symptom: k.value,
@@ -412,6 +486,25 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
       gravity: k.fallback
         ? 'en attendant, le relais refait lui-même les contrôles du site.'
         : 'le relais ne les relève pas ; les contrôles du site restent faits par le cockpit.',
+    });
+  }
+  // MAKLOR (contrôles du secours). Pas mesuré à ce passage (le cockpit s'en charge) : incident laissé tel quel.
+  const m1 = by.M1;
+  const m2 = by.M2;
+  if (!m1) unmeasured.add('maklor_api');
+  else if (m1.status === 'crit') {
+    out.push({
+      key: 'maklor_api', level: 'urgent', panne: true, symptom: m1.value,
+      what: `L'API de MAKLOR ne répond plus correctement (${m1.value}).`,
+      gravity: 'les clients ne peuvent plus utiliser MAKLOR : connexion et cockpit en panne.',
+    });
+  }
+  if (!m2) unmeasured.add('maklor_connexion');
+  else if (m2.status === 'crit') {
+    out.push({
+      key: 'maklor_connexion', level: 'important', panne: false, symptom: m2.value,
+      what: `La page de connexion de MAKLOR ne répond plus correctement (${m2.value}).`,
+      gravity: 'les clients risquent de ne plus pouvoir ouvrir leur espace.',
     });
   }
   if (!a) {
@@ -685,7 +778,8 @@ export async function runChecks({ fetchImpl, sleep, cfg = CONFIG }) {
   ]);
   const c = checkFreshness(a, cfg);
   const d = checkDisk(a, cfg);
-  return [a, b, c, d];
+  const maklor = cfg.controleMaklor ? await checkMaklor({ fetchImpl, sleep, cfg }) : [];
+  return [a, b, c, d, ...maklor];
 }
 
 /**
@@ -717,7 +811,19 @@ export async function checkPrincipal({ fetchImpl, env, nowMs, cfg = CONFIG }) {
     const s = body && body.surveillance_site;
     if (res.status !== 200) return { id: 'P', status: 'crit', value: `cockpit : HTTP ${res.status}` };
     if (!s) return { id: 'P', status: 'crit', value: 'cockpit joignable, mais sans signe de vie de la surveillance' };
-    if (!s.actif) return { id: 'P', status: 'crit', value: 'surveillance désactivée dans le cockpit' };
+    if (!s.actif) {
+      // Surveillance du cockpit éteinte VOLONTAIREMENT (SURVEILLANCE_SITE_ACTIVE=false, mulklick.ch étant statique) :
+      // plus une panne. Le secours fait alors LUI-MÊME les contrôles (mulklick.ch et MAKLOR) à chaque passage :
+      // ne pas lui passer la main. Toute vraie panne du cockpit (injoignable, HTTP ≠ 200, signe de vie périmé)
+      // reste critique. Remettre `principalDesactiveVoulu: false` pour rendre l'état critique à nouveau.
+      if (cfg.principalDesactiveVoulu) {
+        return {
+          id: 'P', status: 'off', health: body,
+          value: 'surveillance du cockpit désactivée (voulu depuis que mulklick.ch est statique) : ce secours contrôle lui-même mulklick.ch et MAKLOR',
+        };
+      }
+      return { id: 'P', status: 'crit', value: 'surveillance désactivée dans le cockpit' };
+    }
     const t = Date.parse(s.dernier_passage);
     if (!Number.isFinite(t)) return { id: 'P', status: 'crit', value: 'aucun passage récent' };
     const age = nowMs - t;
@@ -862,7 +968,7 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
   let boiteLivres = 0;
   if (env.PRINCIPAL_HEALTH_URL) {
     const p = await checkPrincipal({ fetchImpl, env, nowMs, cfg });
-    if (p.status === 'ok') {
+    if (p.status === 'ok' || p.status === 'off') {
       // Cockpit vivant : relever sa boîte d'alertes (livraison par ce bot), puis lire ses diagnostics.
       const box = await releverBoite({ fetchImpl, env, log, cfg });
       boiteLivres = box.delivered;
@@ -875,7 +981,8 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
       const repli = box.kind === 'erreur' || box.kind === 'absent' || sansJetonSurGitHub;
       if (k.status === 'crit') k.fallback = repli;
       results = [p, checkTelegramCockpit(p), k];
-      if (repli) {
+      // Surveillance du cockpit éteinte (p.status === 'off') : le cockpit ne fait PLUS les contrôles, le secours les fait.
+      if (repli || p.status === 'off') {
         results.push(...(await runChecks({ fetchImpl, sleep, cfg })));
       } else if (prevState && prevState.version === 2) {
         // Le cockpit fait les contrôles du site. Le secours se tait et lui passe la main
