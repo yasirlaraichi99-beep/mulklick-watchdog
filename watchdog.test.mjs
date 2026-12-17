@@ -8,6 +8,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CONFIG, checkPage } from './watchdog.mjs';
+// Les tests historiques simulent un site AVEC base (/api/health) : ils tournent en mode controleBase.
+// Le mode « site statique » (réglage par défaut depuis le 17.12.2026) a ses propres tests, en fin de fichier.
+CONFIG.controleBase = true;
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -931,4 +934,31 @@ test('rappel : un rappel non parti n’avance pas l’état (il repart au passag
   const sonores = r3.calls.telegram.filter((m) => !m.silent);
   assert.equal(sonores.length, 1);
   assert.match(sonores[0].text, /TOUJOURS EN COURS/);
+});
+
+
+// ───────── 17.12.2026 : site statique (plus de base) — le faux positif de /api/health ─────────
+test('site statique : /api/health en 503 (db_ok=false) ne déclenche plus rien, A vérifie la page', async () => {
+  const { checkHealth, checkFreshness, checkDisk, CONFIG: C } = await import('./watchdog.mjs');
+  const cfg = { ...C, controleBase: false, retryDelayMs: 0 };
+  const vus = [];
+  const fetchImpl = async (url) => {
+    vus.push(String(url));
+    if (String(url).includes('/api/health')) return { status: 503, json: async () => ({ db_ok: false }), text: async () => '' };
+    return { status: 200, json: async () => ({}), text: async () => '<html></html>' };
+  };
+  const a = await checkHealth({ fetchImpl, sleep: async () => {}, cfg });
+  assert.equal(a.status, 'ok');
+  assert.ok(vus.every((u) => !u.includes('/api/health')), 'plus aucun appel à /api/health');
+  assert.equal(checkFreshness(a, cfg).status, 'skip');
+  assert.equal(checkDisk(a, cfg).status, 'skip');
+});
+
+test('site statique : si la page ne répond plus (503), A reste CRITIQUE', async () => {
+  const { checkHealth, CONFIG: C } = await import('./watchdog.mjs');
+  const cfg = { ...C, controleBase: false, retryDelayMs: 0 };
+  const fetchImpl = async () => ({ status: 503, json: async () => ({}), text: async () => '' });
+  const a = await checkHealth({ fetchImpl, sleep: async () => {}, cfg });
+  assert.equal(a.status, 'crit');
+  assert.match(a.value, /site injoignable : HTTP 503/);
 });
