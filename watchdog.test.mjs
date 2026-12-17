@@ -11,6 +11,10 @@ import { runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CON
 // Les tests historiques simulent un site AVEC base (/api/health) : ils tournent en mode controleBase.
 // Le mode « site statique » (réglage par défaut depuis le 17.12.2026) a ses propres tests, en fin de fichier.
 CONFIG.controleBase = true;
+// Idem : les contrôles MAKLOR et la tolérance « surveillance du cockpit désactivée voulue » (17.12.2026) sont
+// éteints pour les tests historiques et testés à part, en fin de fichier, avec une config explicite.
+CONFIG.controleMaklor = false;
+CONFIG.principalDesactiveVoulu = false;
 
 const MIN = 60_000;
 const H = 60 * MIN;
@@ -961,4 +965,145 @@ test('site statique : si la page ne répond plus (503), A reste CRITIQUE', async
   const a = await checkHealth({ fetchImpl, sleep: async () => {}, cfg });
   assert.equal(a.status, 'crit');
   assert.match(a.value, /site injoignable : HTTP 503/);
+});
+
+// ───────── 17.12.2026 : contrôles MAKLOR et cockpit « surveillance désactivée voulue » ─────────
+const CFG_NEUF = { ...CONFIG, controleBase: false, controleMaklor: true, principalDesactiveVoulu: true, retryDelayMs: 0 };
+
+/** Faux réseau MAKLOR + mulklick statique + Telegram + cockpit. `m` règle chaque réponse. */
+function netMaklor(m = {}) {
+  const calls = { telegram: [], maklor: [], hosts: [] };
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    calls.hosts.push(u.hostname + u.pathname);
+    if (u.hostname === 'api.telegram.org') {
+      const body = JSON.parse(init.body);
+      calls.telegram.push({ text: body.text, silent: body.disable_notification === true });
+      return jsonRes(200, { ok: true, result: { message_id: 1 } });
+    }
+    if (u.hostname === 'api.maklor.ch' && u.pathname === '/api/v1/health') {
+      calls.maklor.push('api');
+      if (m.apiThrows) throw Object.assign(new Error('x'), { name: 'TimeoutError' });
+      const seq = m.apiSeq ? m.apiSeq[Math.min(calls.maklor.filter((x) => x === 'api').length - 1, m.apiSeq.length - 1)] : null;
+      if (seq) return jsonRes(seq.status, seq.body);
+      return jsonRes(m.apiStatus ?? 200, m.apiBody ?? { status: 'ok' });
+    }
+    if (u.hostname === 'www.maklor.ch' && u.pathname === '/espace/connexion') {
+      calls.maklor.push('connexion');
+      return textRes(m.connexionStatus ?? 200, '<html></html>');
+    }
+    if (u.hostname === 'www.maklor.ch' && u.pathname === '/espace') {
+      calls.maklor.push('espace');
+      assert.equal(init.redirect, 'manual', '/espace doit être lu sans suivre la redirection');
+      return { status: m.espaceStatus ?? 307, headers: { get: (k) => (k.toLowerCase() === 'location' ? (m.espaceLocation ?? '/espace/connexion') : null) }, json: async () => ({}), text: async () => '' };
+    }
+    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/fr') return textRes(200, '<html></html>');
+    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/fr/intelligence') return textRes(200, HEALTHY_HTML);
+    if (u.hostname === 'cockpit.example' && u.pathname === '/health') {
+      return jsonRes(m.principalStatus ?? 200, m.principal ?? { status: 'ok', surveillance_site: { actif: false, dernier_passage: null } });
+    }
+    throw new Error(`URL inattendue : ${u.hostname}${u.pathname}`);
+  };
+  return { fetchImpl, calls };
+}
+
+async function passage(m, { env = {}, prevState = null, nowMs = T0, cfg = CFG_NEUF } = {}) {
+  const net = netMaklor(m);
+  const sleeps = [];
+  const logs = [];
+  const out = await runOnce({
+    fetchImpl: net.fetchImpl, sleep: async (ms) => { sleeps.push(ms); },
+    env: { ...BASE_ENV, ...env }, prevState, nowMs, log: (l) => logs.push(l), cfg,
+  });
+  return { ...out, calls: net.calls, sleeps, logs, byId: Object.fromEntries(out.results.map((r) => [r.id, r])) };
+}
+
+test('MAKLOR tout va bien : aucun message, les 3 adresses sont contrôlées', async () => {
+  const r = await passage({});
+  assert.equal(r.byId.M1.status, 'ok');
+  assert.equal(r.byId.M2.status, 'ok');
+  assert.deepEqual(r.sent, []);
+  assert.deepEqual([...new Set(r.calls.maklor)].sort(), ['api', 'connexion', 'espace']);
+});
+
+test('MAKLOR API en panne (503) : 3 essais espacés puis UN message URGENT sonore en français', async () => {
+  const r = await passage({ apiStatus: 503, apiBody: {} });
+  assert.equal(r.calls.maklor.filter((x) => x === 'api').length, 3, '3 essais avant d\'alerter');
+  assert.ok(r.sleeps.length >= 2);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].silent, false, 'URGENT = sonore');
+  assert.match(r.sent[0].text, /URGENT — L'API de MAKLOR ne répond plus correctement \(HTTP 503/);
+  assert.match(r.sent[0].text, /clients ne peuvent plus utiliser MAKLOR/);
+  assert.match(r.sent[0].text, /Action : Railway → service maklor-backend/);
+});
+
+test('MAKLOR API : 200 mais status différent de ok = panne ; un échec passager (3e essai bon) = rien', async () => {
+  const faux = await passage({ apiBody: { status: 'degraded' } });
+  assert.equal(faux.byId.M1.status, 'crit');
+  assert.match(faux.byId.M1.value, /réponse inattendue/);
+  const passager = await passage({ apiSeq: [{ status: 503, body: {} }, { status: 503, body: {} }, { status: 200, body: { status: 'ok' } }] });
+  assert.equal(passager.byId.M1.status, 'ok');
+  assert.deepEqual(passager.sent, []);
+});
+
+test('MAKLOR page de connexion en panne : UN message IMPORTANT silencieux', async () => {
+  const r = await passage({ connexionStatus: 502 });
+  assert.equal(r.calls.maklor.filter((x) => x === 'connexion').length, 3);
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.sent[0].silent, true, 'IMPORTANT = sans son');
+  assert.match(r.sent[0].text, /IMPORTANT — La page de connexion de MAKLOR ne répond plus correctement \(page de connexion : HTTP 502/);
+});
+
+test('MAKLOR /espace : doit répondre 307 vers la connexion (200, ou 307 ailleurs = IMPORTANT)', async () => {
+  const code200 = await passage({ espaceStatus: 200 });
+  assert.match(code200.byId.M2.value, /\/espace : HTTP 200 \(307 attendu\)/);
+  const ailleurs = await passage({ espaceLocation: '/de' });
+  assert.match(ailleurs.byId.M2.value, /307 mais pas vers la connexion/);
+  assert.equal(ailleurs.sent[0].silent, true);
+});
+
+test('MAKLOR : pas de nouveau message tant que la panne dure (un seul message d\'ouverture)', async () => {
+  const p1 = await passage({ apiStatus: 503, apiBody: {} });
+  const p2 = await passage({ apiStatus: 503, apiBody: {} }, { prevState: JSON.parse(JSON.stringify(p1.stateToWrite)), nowMs: T0 + 10 * MIN });
+  assert.equal(p1.sent.length, 1);
+  assert.deepEqual(p2.sent, []);
+});
+
+test('mulklick.ch : comportement inchangé quand les contrôles MAKLOR sont éteints', async () => {
+  const cfg = { ...CFG_NEUF, controleMaklor: false };
+  const r = await passage({}, { cfg });
+  assert.deepEqual(r.results.map((x) => x.id).filter((id) => id.startsWith('M')), []);
+  assert.equal(r.calls.maklor.length, 0);
+  assert.equal(r.byId.A.status, 'ok');
+  assert.equal(r.byId.B.status, 'ok');
+});
+
+test('P : surveillance du cockpit désactivée VOULUE → pas une panne, le secours fait lui-même les contrôles', async () => {
+  const r = await passage({}, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
+  assert.equal(r.byId.P.status, 'off');
+  assert.match(r.byId.P.value, /désactivée \(voulu depuis que mulklick\.ch est statique\)/);
+  assert.ok(r.byId.A && r.byId.B && r.byId.M1 && r.byId.M2, 'le secours ne passe pas la main : A, B, M1 et M2 sont mesurés');
+  assert.deepEqual(r.sent, [], 'aucun message pour cet état voulu');
+});
+
+test('P : le cockpit injoignable ou en erreur reste CRITIQUE ; tolérance coupée = comme avant', async () => {
+  const hs = await passage({ principalStatus: 503, principal: {} }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
+  assert.equal(hs.byId.P.status, 'crit');
+  assert.match(hs.byId.P.value, /HTTP 503/);
+  const ancien = await passage({}, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' }, cfg: { ...CFG_NEUF, principalDesactiveVoulu: false } });
+  assert.equal(ancien.byId.P.status, 'crit');
+  assert.equal(ancien.byId.P.value, 'surveillance désactivée dans le cockpit');
+});
+
+test('P désactivée voulue + MAKLOR en panne : le message URGENT part quand même', async () => {
+  const r = await passage({ apiStatus: 500, apiBody: {} }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
+  assert.equal(r.sent.length, 1);
+  assert.match(r.sent[0].text, /URGENT — L'API de MAKLOR/);
+});
+
+test('cockpit vivant avec surveillance active : il garde la main, le secours ne contrôle pas MAKLOR', async () => {
+  const actif = { status: 'ok', surveillance_site: { actif: true, dernier_passage: new Date(T0 - MIN).toISOString() } };
+  const r = await passage({ principal: actif }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
+  assert.equal(r.byId.P.status, 'ok');
+  assert.equal(r.calls.maklor.length, 0);
 });
