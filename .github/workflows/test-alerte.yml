@@ -1,0 +1,26 @@
+name: Test d'alerte (à la main seulement)
+
+# Envoie sur Telegram une fausse panne « TEST » (avec son) puis son « RÉSOLU » (sans son), par le même envoi
+# que les vraies alertes. Prouve que la chaîne relais → « Mulklick Alertes » fonctionne. Jamais lancé par le cron.
+# Les secrets TELEGRAM_BOT_TOKEN et TELEGRAM_CHAT_ID sont ceux du dépôt ; le script ne les écrit jamais.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Récupérer le script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Envoyer la fausse panne puis le RÉSOLU
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node watchdog.mjs --test-alerte

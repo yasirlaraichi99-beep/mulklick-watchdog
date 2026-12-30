@@ -3,6 +3,10 @@
 // alertes sur Telegram. Aucune clé d'API n'est nécessaire.
 // DÉPÔT PUBLIC : aucun secret ni identifiant interne dans ce code, tout passe par les secrets GitHub.
 //
+// Pages d'accueil (30.12.2026) : mulklick.ch, www.mulklick.ch, maklor.ch, www.maklor.ch et mulklick-renov.ch sont lus
+// COMME UN NAVIGATEUR (Sec-Fetch-Mode: navigate, via node:https : le fetch de Node le remplace par « cors »),
+// redirections suivies : 200 final + texte de la marque, sinon URGENT avec son. La connexion MAKLOR est URGENT aussi.
+//
 // Quatre contrôles :
 //   A — panne      : GET /api/health → 200 et db_ok=true, 3 essais espacés de 20 s.
 //   B — page       : GET /fr/intelligence → les cartes nationales ont une donnée. Deux formats lus :
@@ -42,6 +46,8 @@
 // (watchdog.test.mjs), qui simulent toutes les réponses réseau — aucun vrai message n'y part.
 
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import https from 'node:https';
+import http from 'node:http';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -68,6 +74,20 @@ export const CONFIG = {
   maklorConnexionUrl: 'https://www.maklor.ch/espace/connexion', // doit répondre 200 : IMPORTANT sinon
   maklorEspaceUrl: 'https://www.maklor.ch/espace', // doit répondre 307 vers /espace/connexion : IMPORTANT sinon
   maklorEspaceRedirection: '/espace/connexion',
+  // ── Pages d'accueil (30.12.2026) ──
+  // mulklick.ch/ a répondu 404 aux navigateurs du 12 au 30.12 sans aucune alerte : nos contrôles n'envoyaient
+  // pas l'en-tête d'un navigateur (Sec-Fetch-Mode: navigate), donc le Worker voyait une requête de robot (307).
+  // Chaque racine est lue COMME UN NAVIGATEUR (node:https, car le fetch de Node remplace Sec-Fetch-Mode par
+  // « cors »), redirections suivies : 200 final ET texte de la marque dans la page, sinon URGENT avec son.
+  controleRacines: true,
+  racines: [
+    { host: 'mulklick.ch', url: 'https://mulklick.ch/', marque: 'mulklick' },
+    { host: 'www.mulklick.ch', url: 'https://www.mulklick.ch/', marque: 'mulklick' },
+    { host: 'maklor.ch', url: 'https://maklor.ch/', marque: 'maklor' },
+    { host: 'www.maklor.ch', url: 'https://www.maklor.ch/', marque: 'maklor' },
+    { host: 'mulklick-renov.ch', url: 'https://mulklick-renov.ch/', marque: 'mulklick' },
+  ],
+  maxRedirections: 5,
   // Le cockpit peut être joignable avec sa surveillance éteinte VOULUE : ce n'est plus une panne (voir checkPrincipal).
   principalDesactiveVoulu: true,
   pagePath: '/fr/intelligence',
@@ -161,6 +181,14 @@ const ACTIONS = {
   principal: 'Railway → service admin-backend : vérifier le dernier déploiement et ses journaux ; en attendant, ce secours fait les contrôles quand il passe.',
   boite: 'onglet Actions de mulklick-watchdog (étape « Secours ») et déploiement du cockpit sur Railway.',
 };
+
+const RACINE = 'racine:';
+const titleOf = (key) => (key.startsWith(RACINE) ? `Page d'accueil ${key.slice(RACINE.length)}` : TITLES[key]);
+const actionOf = (key) =>
+  key.startsWith(RACINE)
+    ? `ouvrir https://${key.slice(RACINE.length)}/ dans Chrome ; si 404 : Cloudflare → Workers → mulklick-site (ou maklor-site) → Deployments, dernière version ; si un déploiement vient de partir, retour arrière.`
+    : ACTIONS[key];
+const isKnownKey = (key) => key.startsWith(RACINE) || Boolean(TITLES[key]);
 
 const ICON = { urgent: '🔴', important: '🟠' };
 const LEVEL = { urgent: 'URGENT', important: 'IMPORTANT' };
@@ -327,6 +355,90 @@ export function checkDisk(healthResult, cfg = CONFIG) {
   return { id: 'D', status: 'warn', value: `niveau disque inconnu : ${level}` };
 }
 
+// ───────────────────────────── pages d'accueil, vues comme un navigateur ─────────────────────────────
+
+/** En-têtes d'un vrai navigateur qui ouvre une page (le Worker de mulklick.ch les traite autrement qu'un robot). */
+export const NAV_HEADERS = {
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'fr-CH,fr;q=0.9',
+  'Cache-Control': 'no-cache',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 MulklickWatchdog/1',
+};
+
+/**
+ * GET « navigateur » avec node:https (ou node:http pour les essais locaux), redirections suivies.
+ * Rend { status, url (adresse finale), body, redirections }. Lève une erreur nommée TimeoutError au délai.
+ */
+export function navigateGet(url, { timeoutMs = CONFIG.requestTimeoutMs, maxRedirections = CONFIG.maxRedirections, headers = NAV_HEADERS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const step = (current, left) =>
+    new Promise((resolve, reject) => {
+      const u = new URL(current);
+      const lib = u.protocol === 'http:' ? http : https;
+      const remaining = Math.max(1, deadline - Date.now());
+      const req = lib.request(u, { method: 'GET', headers }, (res) => {
+        const code = res.statusCode ?? 0;
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume();
+          if (left <= 0) return reject(Object.assign(new Error('trop de redirections'), { name: 'RedirectError' }));
+          let next;
+          try {
+            next = new URL(res.headers.location, current).toString();
+          } catch {
+            return reject(Object.assign(new Error('redirection illisible'), { name: 'RedirectError' }));
+          }
+          return step(next, left - 1).then(
+            (r) => resolve({ ...r, redirections: r.redirections + 1 }),
+            reject,
+          );
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          size += c.length;
+          if (size <= 1_000_000) chunks.push(c);
+        });
+        res.on('end', () => resolve({ status: code, url: current, body: Buffer.concat(chunks).toString('utf8'), redirections: 0 }));
+        res.on('error', reject);
+      });
+      req.setTimeout(remaining, () => req.destroy(Object.assign(new Error('délai dépassé'), { name: 'TimeoutError' })));
+      req.on('error', reject);
+      req.end();
+    });
+  return step(url, maxRedirections);
+}
+
+/** R — la racine d'un site vue comme un navigateur : 200 final + texte de la marque, 3 essais espacés. */
+export async function checkRacine({ navImpl = navigateGet, sleep, cfg = CONFIG, racine }) {
+  const id = `R_${racine.host}`;
+  let last = '';
+  for (let attempt = 1; attempt <= cfg.healthAttempts; attempt += 1) {
+    try {
+      const sep = racine.url.includes('?') ? '&' : '?';
+      const res = await navImpl(`${racine.url}${sep}wd=${Date.now()}`, { timeoutMs: cfg.requestTimeoutMs, maxRedirections: cfg.maxRedirections });
+      if (res.status !== 200) {
+        last = `HTTP ${res.status} (200 attendu en navigateur)`;
+      } else if (!new RegExp(racine.marque, 'i').test(res.body || '')) {
+        last = `HTTP 200 mais le texte « ${racine.marque} » est absent de la page`;
+      } else {
+        return { id, host: racine.host, status: 'ok', value: `${racine.host}/ : HTTP 200 en navigateur${res.redirections ? ` après ${res.redirections} redirection(s)` : ''}, texte « ${racine.marque} » présent` };
+      }
+    } catch (e) {
+      last = errText(e);
+    }
+    if (attempt < cfg.healthAttempts) await sleep(cfg.retryDelayMs);
+  }
+  return { id, host: racine.host, status: 'crit', value: `${last} (${cfg.healthAttempts} essais à ${cfg.retryDelayMs / 1000} s)` };
+}
+
+export async function checkRacines({ navImpl = navigateGet, sleep, cfg = CONFIG }) {
+  return Promise.all(cfg.racines.map((racine) => checkRacine({ navImpl, sleep, cfg, racine })));
+}
+
 // ───────────────────────────── MAKLOR ─────────────────────────────
 
 /** M1 — l'API de MAKLOR : HTTP 200 ET corps {"status":"ok"}, 3 essais espacés. */
@@ -412,7 +524,7 @@ export function normalizeState(prev) {
   const s = structuredClone(prev);
   for (const k of ['incidents', 'pending', 'diskSteps']) if (!isObj(s[k])) s[k] = {};
   for (const k of ['period', 'sound', 'closed', 'lastWeeklyKey']) delete s[k];
-  for (const k of ['incidents', 'pending']) for (const key of Object.keys(s[k])) if (!TITLES[key]) delete s[k][key];
+  for (const k of ['incidents', 'pending']) for (const key of Object.keys(s[k])) if (!isKnownKey(key)) delete s[k][key];
   if (typeof s.lastRunAt !== 'number') s.lastRunAt = null;
   if (typeof s.heartbeatFails !== 'number') s.heartbeatFails = 0;
   if (!isObj(s.pendingGap)) s.pendingGap = null;
@@ -502,10 +614,28 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
   if (!m2) unmeasured.add('maklor_connexion');
   else if (m2.status === 'crit') {
     out.push({
-      key: 'maklor_connexion', level: 'important', panne: false, symptom: m2.value,
+      // 30.12.2026 : la connexion des clients en panne est URGENT, avec son, comme l'API.
+      key: 'maklor_connexion', level: 'urgent', panne: true, symptom: m2.value,
       what: `La page de connexion de MAKLOR ne répond plus correctement (${m2.value}).`,
       gravity: 'les clients risquent de ne plus pouvoir ouvrir leur espace.',
     });
+  }
+  // Pages d'accueil (vues comme un navigateur) : URGENT dès le premier passage (les 3 essais ont déjà eu lieu).
+  const racinesMesurees = new Set();
+  for (const r of results) {
+    if (!r.id.startsWith('R_')) continue;
+    const key = `${RACINE}${r.host}`;
+    racinesMesurees.add(key);
+    if (r.status === 'crit') {
+      out.push({
+        key, level: 'urgent', panne: true, symptom: r.value,
+        what: `La page d'accueil ${r.host} ne s'ouvre plus correctement dans un navigateur (${r.value}).`,
+        gravity: 'les visiteurs voient une erreur en arrivant sur le site.',
+      });
+    }
+  }
+  for (const key of [...Object.keys(state.incidents), ...Object.keys(state.pending)]) {
+    if (key.startsWith(RACINE) && !racinesMesurees.has(key)) unmeasured.add(key);
   }
   if (!a) {
     // Mode secours, cockpit vivant : les contrôles du site sont faits par le cockpit, pas ici.
@@ -604,20 +734,20 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
 
 function incidentText(inc, since) {
   const head = `${ICON[inc.level]} ${LEVEL[inc.level]} — ${inc.what}`;
-  return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${ACTIONS[inc.key]}`].join('\n');
+  return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${actionOf(inc.key)}`].join('\n');
 }
 
 /** Rappel d'une panne URGENT toujours ouverte : même gabarit de 3 lignes que l'ouverture. */
 function rappelText(inc, since, nowMs) {
   const head = `${ICON.urgent} ${LEVEL.urgent} — TOUJOURS EN COURS depuis ${fmtDuration(nowMs - since)} : ${inc.what}`;
-  return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${ACTIONS[inc.key]}`].join('\n');
+  return [head, `Gravité : ${inc.gravity} Depuis ${fmtUtc(since)}.`, `Action : ${actionOf(inc.key)}`].join('\n');
 }
 
 /** Message de fin : durée, début → fin, cause = dernier symptôme mesuré (jamais une supposition). */
 function closeText(key, okSince, openedAt, symptom) {
   const cause = typeof symptom === 'string' && symptom ? symptom.replace(/[.\s]+$/, '') : 'non identifiée par la surveillance';
   return [
-    `🟢 RÉSOLU — ${TITLES[key]} : ${fmtDuration(okSince - openedAt)} (${fmtUtc(openedAt).replace(' UTC', '')} → ${fmtUtc(okSince)}).`,
+    `🟢 RÉSOLU — ${titleOf(key)} : ${fmtDuration(okSince - openedAt)} (${fmtUtc(openedAt).replace(' UTC', '')} → ${fmtUtc(okSince)}).`,
     `Cause : ${cause}.`,
   ].join('\n');
 }
@@ -771,15 +901,16 @@ async function pingHeartbeat(fetchImpl, url, ok) {
 
 // ───────────────────────────── orchestration ─────────────────────────────
 
-export async function runChecks({ fetchImpl, sleep, cfg = CONFIG }) {
-  const [a, b] = await Promise.all([
+export async function runChecks({ fetchImpl, sleep, cfg = CONFIG, navImpl = navigateGet }) {
+  const [a, b, racines] = await Promise.all([
     checkHealth({ fetchImpl, sleep, cfg }),
     checkPage({ fetchImpl, sleep, cfg }),
+    cfg.controleRacines ? checkRacines({ navImpl, sleep, cfg }) : [],
   ]);
   const c = checkFreshness(a, cfg);
   const d = checkDisk(a, cfg);
   const maklor = cfg.controleMaklor ? await checkMaklor({ fetchImpl, sleep, cfg }) : [];
-  return [a, b, c, d, ...maklor];
+  return [a, b, c, d, ...maklor, ...racines];
 }
 
 /**
@@ -962,7 +1093,7 @@ export function checkAncienneteBoite(box, principal, nowMs, cfg = CONFIG) {
 
 const CLES_DU_SITE = ['base', 'site', 'fraicheur', 'disque', 'disque_lecture'];
 
-export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, nowMs = Date.now(), log = console.log, cfg = CONFIG }) {
+export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, nowMs = Date.now(), log = console.log, cfg = CONFIG, navImpl = navigateGet }) {
   let results;
   let failed = false;
   let boiteLivres = 0;
@@ -983,7 +1114,7 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
       results = [p, checkTelegramCockpit(p), k];
       // Surveillance du cockpit éteinte (p.status === 'off') : le cockpit ne fait PLUS les contrôles, le secours les fait.
       if (repli || p.status === 'off') {
-        results.push(...(await runChecks({ fetchImpl, sleep, cfg })));
+        results.push(...(await runChecks({ fetchImpl, sleep, cfg, navImpl })));
       } else if (prevState && prevState.version === 2) {
         // Le cockpit fait les contrôles du site. Le secours se tait et lui passe la main
         // (ses propres incidents du site sont oubliés sans message : le cockpit a les siens).
@@ -994,10 +1125,10 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
         }
       }
     } else {
-      results = [p, ...(await runChecks({ fetchImpl, sleep, cfg }))];
+      results = [p, ...(await runChecks({ fetchImpl, sleep, cfg, navImpl }))];
     }
   } else {
-    results = await runChecks({ fetchImpl, sleep, cfg });
+    results = await runChecks({ fetchImpl, sleep, cfg, navImpl });
   }
   for (const r of results) log(`[${r.id}] ${r.status.toUpperCase()} — ${r.value}`);
 
@@ -1033,8 +1164,29 @@ async function readState(file) {
   }
 }
 
+/**
+ * Preuve de chaîne (30.12.2026), à la demande de Yasir : une fausse panne « TEST » avec son, puis son « RÉSOLU »
+ * sans son, par le MÊME envoi Telegram que les vraies alertes. Lancé à la main (workflow « Test d'alerte »),
+ * jamais par le cron. Aucune action sur le site, aucun état modifié.
+ */
+export async function runTestAlerte({ fetchImpl, env, nowMs = Date.now(), log = console.log }) {
+  const t = fmtUtc(nowMs);
+  const textes = [
+    { text: [`🔴 URGENT — TEST : fausse panne de la surveillance (relais GitHub), à ignorer.`, `Gravité : aucune, c'est un essai de la chaîne d'alertes. Depuis ${t}.`, 'Action : aucune. Le message « RÉSOLU » suit.'].join('\n'), silent: false },
+    { text: [`🟢 RÉSOLU — TEST : fausse panne du relais GitHub : 0 min (${t.replace(' UTC', '')} → ${t}).`, 'Cause : essai de la chaîne d\'alertes demandé par Yasir.'].join('\n'), silent: true },
+  ];
+  for (const m of textes) {
+    await sendTelegram({ fetchImpl, token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, text: m.text, silent: m.silent });
+    log(`Telegram : message TEST envoyé (${m.silent ? 'sans son' : 'avec son'}).`);
+  }
+}
+
 async function main() {
   const env = process.env;
+  if (process.argv.includes('--test-alerte')) {
+    await runTestAlerte({ fetchImpl: fetch, env });
+    return;
+  }
   const file = env.WATCHDOG_STATE_FILE || '.watchdog-state/state.json';
   const prevState = await readState(file);
   console.log(prevState ? `État précédent relu (${file}).` : 'Aucun état précédent : premier passage.');

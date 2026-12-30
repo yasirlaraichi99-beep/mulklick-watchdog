@@ -6,14 +6,17 @@
 //   node --test watchdog.test.mjs
 
 import { test } from 'node:test';
+import http from 'node:http';
 import assert from 'node:assert/strict';
-import { runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CONFIG, checkPage } from './watchdog.mjs';
+import { runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CONFIG, checkPage, navigateGet, checkRacine, NAV_HEADERS, runTestAlerte } from './watchdog.mjs';
 // Les tests historiques simulent un site AVEC base (/api/health) : ils tournent en mode controleBase.
 // Le mode « site statique » (réglage par défaut depuis le 17.12.2026) a ses propres tests, en fin de fichier.
 CONFIG.controleBase = true;
 // Idem : les contrôles MAKLOR et la tolérance « surveillance du cockpit désactivée voulue » (17.12.2026) sont
 // éteints pour les tests historiques et testés à part, en fin de fichier, avec une config explicite.
 CONFIG.controleMaklor = false;
+// Les pages d'accueil vues comme un navigateur (30.12.2026) ont leurs propres tests, avec un serveur local.
+CONFIG.controleRacines = false;
 CONFIG.principalDesactiveVoulu = false;
 
 const MIN = 60_000;
@@ -1046,20 +1049,20 @@ test('MAKLOR API : 200 mais status différent de ok = panne ; un échec passager
   assert.deepEqual(passager.sent, []);
 });
 
-test('MAKLOR page de connexion en panne : UN message IMPORTANT silencieux', async () => {
+test('MAKLOR page de connexion en panne : UN message URGENT avec son (30.12.2026)', async () => {
   const r = await passage({ connexionStatus: 502 });
   assert.equal(r.calls.maklor.filter((x) => x === 'connexion').length, 3);
   assert.equal(r.sent.length, 1);
-  assert.equal(r.sent[0].silent, true, 'IMPORTANT = sans son');
-  assert.match(r.sent[0].text, /IMPORTANT — La page de connexion de MAKLOR ne répond plus correctement \(page de connexion : HTTP 502/);
+  assert.equal(r.sent[0].silent, false, 'URGENT = avec son');
+  assert.match(r.sent[0].text, /URGENT — La page de connexion de MAKLOR ne répond plus correctement \(page de connexion : HTTP 502/);
 });
 
-test('MAKLOR /espace : doit répondre 307 vers la connexion (200, ou 307 ailleurs = IMPORTANT)', async () => {
+test('MAKLOR /espace : doit répondre 307 vers la connexion (200, ou 307 ailleurs = URGENT)', async () => {
   const code200 = await passage({ espaceStatus: 200 });
   assert.match(code200.byId.M2.value, /\/espace : HTTP 200 \(307 attendu\)/);
   const ailleurs = await passage({ espaceLocation: '/de' });
   assert.match(ailleurs.byId.M2.value, /307 mais pas vers la connexion/);
-  assert.equal(ailleurs.sent[0].silent, true);
+  assert.equal(ailleurs.sent[0].silent, false);
 });
 
 test('MAKLOR : pas de nouveau message tant que la panne dure (un seul message d\'ouverture)', async () => {
@@ -1106,4 +1109,176 @@ test('cockpit vivant avec surveillance active : il garde la main, le secours ne 
   const r = await passage({ principal: actif }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
   assert.equal(r.byId.P.status, 'ok');
   assert.equal(r.calls.maklor.length, 0);
+});
+
+
+// ───────────────────────────── 30.12.2026 : pages d'accueil vues comme un navigateur ─────────────────────────────
+// Serveur LOCAL qui rejoue la panne réelle de mulklick.ch (12 → 30.12.2026) : 404 quand l'en-tête
+// « Sec-Fetch-Mode: navigate » est présent, 307 vers /fr sinon. Aucun appel réseau extérieur.
+
+function serveurRacine(mode) {
+  const vus = [];
+  const server = http.createServer((req, res) => {
+    vus.push({ path: req.url, mode: req.headers['sec-fetch-mode'], dest: req.headers['sec-fetch-dest'], accept: req.headers.accept });
+    const navigue = req.headers['sec-fetch-mode'] === 'navigate';
+    if (req.url.startsWith('/fr')) {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(mode.sansMarque ? '<html>autre chose</html>' : '<html><title>Mulklick</title></html>');
+    }
+    if (mode.panneNavigateur && navigue) {
+      res.writeHead(404, { 'content-type': 'text/html' });
+      return res.end('<html>Mulklick 404</html>');
+    }
+    if (mode.boucle) {
+      res.writeHead(307, { location: '/boucle' });
+      return res.end();
+    }
+    res.writeHead(307, { location: '/fr' });
+    res.end();
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, vus, port: server.address().port })));
+}
+
+const cfgRacine = (port) => ({
+  ...CONFIG,
+  controleBase: false,
+  controleMaklor: false,
+  controleRacines: true,
+  principalDesactiveVoulu: false,
+  racines: [{ host: '127.0.0.1', url: `http://127.0.0.1:${port}/`, marque: 'mulklick' }],
+  retryDelayMs: 0,
+});
+const noSleep = async () => {};
+
+function fetchTelegram(telegram) {
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === 'api.telegram.org') {
+      const body = JSON.parse(init.body);
+      telegram.push({ text: body.text, silent: body.disable_notification === true });
+      return jsonRes(200, { ok: true, result: { message_id: telegram.length } });
+    }
+    if (u.pathname === '/fr/intelligence') return textRes(200, RESERVED_HEALTHY_HTML);
+    return textRes(200, '<html>ok</html>');
+  };
+}
+
+test('RACINES — le contrôle envoie bien Sec-Fetch-Mode: navigate (et non cors), Dest document, Accept text/html', async () => {
+  assert.equal(NAV_HEADERS['Sec-Fetch-Mode'], 'navigate');
+  const { server, vus, port } = await serveurRacine({});
+  try {
+    const r = await navigateGet(`http://127.0.0.1:${port}/`);
+    assert.equal(r.status, 200);
+    assert.equal(r.redirections, 1, 'la redirection 307 vers /fr est suivie');
+    assert.ok(r.body.includes('Mulklick'));
+    assert.ok(vus.length >= 2);
+    for (const v of vus) {
+      assert.equal(v.mode, 'navigate', 'le serveur reçoit « navigate », jamais « cors »');
+      assert.equal(v.dest, 'document');
+      assert.ok(v.accept.startsWith('text/html'));
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('RACINES — site sain : aucune alerte', async () => {
+  const { server, port } = await serveurRacine({});
+  try {
+    const telegram = [];
+    const out = await runOnce({ fetchImpl: fetchTelegram(telegram), sleep: noSleep, env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c' }, prevState: null, nowMs: T0, log: () => {}, cfg: cfgRacine(port) });
+    assert.equal(out.exitCode, 0);
+    assert.equal(telegram.length, 0);
+    assert.equal(out.results.find((r) => r.id === 'R_127.0.0.1').status, 'ok');
+  } finally {
+    server.close();
+  }
+});
+
+test('RACINES — REJEU DE LA PANNE (404 en navigateur, 307 sans) : alerte URGENT avec son dès le premier passage, puis RÉSOLU après 1 h', async () => {
+  const { server, vus, port } = await serveurRacine({ panneNavigateur: true });
+  const cfg = cfgRacine(port);
+  try {
+    const telegram = [];
+    const env = { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c' };
+    // Preuve que la panne n'est visible QUE avec l'en-tête : une requête sans « navigate » passe (307 puis 200).
+    const sansEntete = await navigateGet(`http://127.0.0.1:${port}/`, { headers: { Accept: 'text/html' } });
+    assert.equal(sansEntete.status, 200, 'sans Sec-Fetch-Mode, le serveur de panne répond normalement');
+    const p1 = await runOnce({ fetchImpl: fetchTelegram(telegram), sleep: noSleep, env, prevState: null, nowMs: T0, log: () => {}, cfg });
+    assert.equal(p1.results.find((r) => r.id === 'R_127.0.0.1').status, 'crit');
+    assert.equal(telegram.length, 1, 'un seul message au premier passage');
+    assert.equal(telegram[0].silent, false, 'URGENT = avec son');
+    assert.match(telegram[0].text, /URGENT/);
+    assert.match(telegram[0].text, /404/);
+    assert.ok(vus.filter((v) => v.mode === 'navigate').length >= 3, '3 essais en navigateur avant d\'alerter');
+    // Deuxième passage, toujours en panne : pas de répétition.
+    const p2 = await runOnce({ fetchImpl: fetchTelegram(telegram), sleep: noSleep, env, prevState: p1.stateToWrite, nowMs: T0 + 10 * MIN, log: () => {}, cfg });
+    assert.equal(telegram.length, 1);
+    // Réparation : le site répond, 1 h de retour à la normale, un seul RÉSOLU.
+    server.close();
+    const sain = await serveurRacine({});
+    const cfgOk = cfgRacine(sain.port);
+    try {
+      let prev = p2.stateToWrite;
+      let t = T0 + 20 * MIN;
+      for (let i = 0; i < 8; i += 1) {
+        const o = await runOnce({ fetchImpl: fetchTelegram(telegram), sleep: noSleep, env, prevState: prev, nowMs: t, log: () => {}, cfg: cfgOk });
+        prev = o.stateToWrite;
+        t += 10 * MIN;
+      }
+      assert.equal(telegram.length, 2, 'ouverture + RÉSOLU, rien d\'autre');
+      assert.match(telegram[1].text, /RÉSOLU/);
+      assert.equal(telegram[1].silent, true);
+    } finally {
+      sain.server.close();
+    }
+  } finally {
+    server.close();
+  }
+});
+
+test('RACINES — HTTP 200 sans le texte de la marque = panne ; boucle de redirections = panne', async () => {
+  const a = await serveurRacine({ sansMarque: true });
+  const b = await serveurRacine({ boucle: true });
+  try {
+    const r1 = await checkRacine({ sleep: noSleep, cfg: cfgRacine(a.port), racine: cfgRacine(a.port).racines[0] });
+    assert.equal(r1.status, 'crit');
+    assert.match(r1.value, /absent/);
+    const r2 = await checkRacine({ sleep: noSleep, cfg: cfgRacine(b.port), racine: cfgRacine(b.port).racines[0] });
+    assert.equal(r2.status, 'crit');
+  } finally {
+    a.server.close();
+    b.server.close();
+  }
+});
+
+test('RACINES — la liste réelle couvre les 5 adresses demandées', () => {
+  assert.deepEqual(CONFIG.racines.map((r) => r.host), ['mulklick.ch', 'www.mulklick.ch', 'maklor.ch', 'www.maklor.ch', 'mulklick-renov.ch']);
+  assert.equal(CONFIG.controleRacines === false || CONFIG.controleRacines === true, true);
+});
+
+test('CONNEXION MAKLOR en panne = URGENT avec son, dès le premier passage', async () => {
+  const cfg = { ...CONFIG, controleBase: false, controleMaklor: true, controleRacines: false, principalDesactiveVoulu: false, retryDelayMs: 0 };
+  const telegram = [];
+  const base = fetchTelegram(telegram);
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === 'api.maklor.ch') return jsonRes(200, { status: 'ok' });
+    if (u.hostname === 'www.maklor.ch') return textRes(500, 'erreur');
+    return base(url, init);
+  };
+  await runOnce({ fetchImpl, sleep: noSleep, env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c' }, prevState: null, nowMs: T0, log: () => {}, cfg });
+  assert.equal(telegram.length, 1);
+  assert.equal(telegram[0].silent, false);
+  assert.match(telegram[0].text, /URGENT/);
+});
+
+test('TEST D\'ALERTE — une fausse panne avec son, puis son RÉSOLU sans son, marqués TEST', async () => {
+  const telegram = [];
+  await runTestAlerte({ fetchImpl: fetchTelegram(telegram), env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c' }, nowMs: T0, log: () => {} });
+  assert.equal(telegram.length, 2);
+  assert.match(telegram[0].text, /URGENT — TEST/);
+  assert.equal(telegram[0].silent, false);
+  assert.match(telegram[1].text, /RÉSOLU — TEST/);
+  assert.equal(telegram[1].silent, true);
 });
