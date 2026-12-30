@@ -63,13 +63,13 @@ function fakeNet(site) {
       calls.pings.push(u.pathname);
       return jsonRes(site.heartbeatDown ? 503 : 200, 'OK');
     }
-    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/api/health') {
+    if (u.hostname === 'www.mulklick.com' && u.pathname === '/api/health') {
       calls.health += 1;
       assert.ok(u.searchParams.get('wd'), 'paramètre anti-cache attendu sur /api/health');
       if (site.healthThrows) throw Object.assign(new Error('x'), { name: 'TimeoutError' });
       return jsonRes(site.healthStatus ?? 200, site.healthBody ?? HEALTH_OK);
     }
-    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/fr/intelligence') {
+    if (u.hostname === 'www.mulklick.com' && u.pathname === '/fr/intelligence') {
       calls.page += 1;
       assert.ok(u.searchParams.get('wd'), 'paramètre anti-cache attendu sur la page');
       return textRes(site.pageStatus ?? 200, site.pageHtml ?? HEALTHY_HTML);
@@ -1000,8 +1000,8 @@ function netMaklor(m = {}) {
       assert.equal(init.redirect, 'manual', '/espace doit être lu sans suivre la redirection');
       return { status: m.espaceStatus ?? 307, headers: { get: (k) => (k.toLowerCase() === 'location' ? (m.espaceLocation ?? '/espace/connexion') : null) }, json: async () => ({}), text: async () => '' };
     }
-    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/fr') return textRes(200, '<html></html>');
-    if (u.hostname === 'www.mulklick.ch' && u.pathname === '/fr/intelligence') return textRes(200, HEALTHY_HTML);
+    if (u.hostname === 'www.mulklick.com' && u.pathname === '/fr') return textRes(200, '<html></html>');
+    if (u.hostname === 'www.mulklick.com' && u.pathname === '/fr/intelligence') return textRes(200, HEALTHY_HTML);
     if (u.hostname === 'cockpit.example' && u.pathname === '/health') {
       return jsonRes(m.principalStatus ?? 200, m.principal ?? { status: 'ok', surveillance_site: { actif: false, dernier_passage: null } });
     }
@@ -1255,7 +1255,7 @@ test('RACINES — HTTP 200 sans le texte de la marque = panne ; boucle de redire
 });
 
 test('RACINES — la liste réelle couvre les 5 adresses demandées', () => {
-  assert.deepEqual(CONFIG.racines.map((r) => r.host), ['mulklick.ch', 'www.mulklick.ch', 'maklor.ch', 'www.maklor.ch', 'mulklick-renov.ch']);
+  assert.deepEqual(CONFIG.racines.map((r) => r.host), ['www.mulklick.com', 'mulklick.com', 'mulklick.ch', 'www.mulklick.ch', 'maklor.ch', 'www.maklor.ch', 'mulklick-renov.ch']);
   assert.equal(CONFIG.controleRacines === false || CONFIG.controleRacines === true, true);
 });
 
@@ -1357,4 +1357,29 @@ test('PRINCIPAL — le cockpit rallumé (surveillance_racines active) compte com
   const off = await checkPrincipal({ fetchImpl: rep(eteint), env, nowMs: T0, cfg: { ...CONFIG, principalDesactiveVoulu: false } });
   assert.equal(off.status, 'crit');
   assert.equal(CONFIG.principalDesactiveVoulu === false || CONFIG.principalDesactiveVoulu === true, true);
+});
+
+// ───────────── 31.12.2026 : bascule vers www.mulklick.com ─────────────
+
+test('BASCULE — le contrôle du site vise www.mulklick.com ; mulklick.com et mulklick.ch gardés ; les accueils sont redirigés puis lus', () => {
+  assert.equal(CONFIG.siteBase, 'https://www.mulklick.com');
+  const hotes = CONFIG.racines.map((r) => r.host);
+  assert.ok(hotes.includes('www.mulklick.com') && hotes.includes('mulklick.com'));
+  assert.ok(hotes.includes('mulklick.ch') && hotes.includes('www.mulklick.ch'), 'le .ch reste surveillé');
+  assert.ok(CONFIG.maxRedirections >= 3, 'mulklick.ch → www.mulklick.com (302) → /de (307) = 2 redirections au moins');
+  for (const r of CONFIG.racines) assert.ok(r.url.startsWith('https://' + r.host + '/'), r.host);
+});
+
+test('BASCULE — une racine qui redirige en 302 vers un chemin, puis en 307 vers /de, est lue 200 (serveur local, deux sauts)', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/de')) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><title>Mulklick</title></html>'); return; }
+    if (req.url.startsWith('/saut2')) { res.writeHead(307, { location: '/de' }); res.end(); return; }
+    res.writeHead(302, { location: '/saut2' }); res.end();
+  });
+  const port = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+  try {
+    const cfg = cfgRacine(port);
+    const r = await checkRacine({ sleep: noSleep, cfg, racine: cfg.racines[0] });
+    assert.equal(r.status, 'ok', r.value);
+  } finally { server.close(); }
 });
