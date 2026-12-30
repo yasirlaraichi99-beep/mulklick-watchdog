@@ -1099,13 +1099,21 @@ export async function releverBoite({ fetchImpl, env, log = console.log, cfg = CO
   const livres = [];
   const refs = [];
   let failed = false;
+  let dejaLivres = 0;
   for (const m of valides) {
-    try {
-      await sendTelegram({ fetchImpl, token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, text: m.texte, silent: m.sonner !== true });
-    } catch (e) {
-      log(`ÉCHEC de l'envoi Telegram (boîte) : ${e.message}`);
-      failed = true;
-      break;
+    // 30.12.2026 : `deja_livre` = le cockpit a DÉJÀ envoyé ce message par « Mulklick Alertes » (envoi direct réussi, bot
+    // vérifié). On en lit la « réf. » (pour ne pas doubler l'alerte) et on l'acquitte, mais on ne l'envoie PAS une 2e fois.
+    // Ancien format (champ absent) : envoi comme avant.
+    if (m.deja_livre === true) {
+      dejaLivres += 1;
+    } else {
+      try {
+        await sendTelegram({ fetchImpl, token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID, text: m.texte, silent: m.sonner !== true });
+      } catch (e) {
+        log(`ÉCHEC de l'envoi Telegram (boîte) : ${e.message}`);
+        failed = true;
+        break;
+      }
     }
     livres.push(m.id);
     // Référence d'incident du cockpit (« réf. racine:mulklick.ch ») : gardée pour ne pas doubler ce message.
@@ -1134,9 +1142,10 @@ export async function releverBoite({ fetchImpl, env, log = console.log, cfg = CO
       ackOk = false;
     }
   }
-  log(`Boîte : ${data.messages.length} relevé(s), ${livres.length} livré(s), ${acquittes} acquitté(s)${ackOk ? '' : ' (acquittement refusé)'}`);
+  const envoyes = livres.length - dejaLivres;
+  log(`Boîte : ${data.messages.length} relevé(s), ${envoyes} livré(s)${dejaLivres ? `, ${dejaLivres} déjà livré(s) par le cockpit (non renvoyés)` : ''}, ${acquittes} acquitté(s)${ackOk ? '' : ' (acquittement refusé)'}`);
   if (!ackOk) return { ...boiteErreur('acquittement refusé : les messages seront relivrés'), delivered: livres.length, failed };
-  return { id: 'K', status: 'ok', kind: 'lu', value: `${data.messages.length} relevé(s), ${livres.length} livré(s), ${acquittes} acquitté(s)`, delivered: livres.length, failed, refs };
+  return { id: 'K', status: 'ok', kind: 'lu', value: `${data.messages.length} relevé(s), ${envoyes} livré(s), ${dejaLivres} déjà livré(s) par le cockpit, ${acquittes} acquitté(s)`, delivered: livres.length, failed, refs };
 }
 
 /** Boîte non relevée ce passage, alors que /health dit que son plus ancien message attend depuis trop longtemps. */
