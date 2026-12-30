@@ -89,7 +89,9 @@ export const CONFIG = {
   ],
   maxRedirections: 5,
   // Le cockpit peut être joignable avec sa surveillance éteinte VOULUE : ce n'est plus une panne (voir checkPrincipal).
-  principalDesactiveVoulu: true,
+  // 30.12.2026 : FAUX. Le cockpit est rallumé (surveillance « 1 minute », champ /health `surveillance_racines`) : une
+  // surveillance désactivée dans le cockpit redevient une panne (IMPORTANT « La surveillance principale ne tourne plus »).
+  principalDesactiveVoulu: false,
   pagePath: '/fr/intelligence',
   // Marqueurs relevés dans le code du site (cartes nationales de /fr/intelligence) :
   // - carte SANS donnée : « Aucune valeur actuelle », une fois par carte vide ;
@@ -995,6 +997,15 @@ export async function checkPrincipal({ fetchImpl, env, nowMs, cfg = CONFIG }) {
     const s = body && body.surveillance_site;
     if (res.status !== 200) return { id: 'P', status: 'crit', value: `cockpit : HTTP ${res.status}` };
     if (!s) return { id: 'P', status: 'crit', value: 'cockpit joignable, mais sans signe de vie de la surveillance' };
+    // Surveillance « 1 minute » du cockpit (accueils, API, base, Railway) : son signe de vie suffit à dire « cockpit actif ».
+    const r = body && body.surveillance_racines;
+    if (r && r.actif) {
+      const tr = Date.parse(r.dernier_passage);
+      if (!Number.isFinite(tr)) return { id: 'P', status: 'crit', value: 'surveillance à la minute : aucun passage récent' };
+      const ageR = nowMs - tr;
+      if (ageR > cfg.principalStaleMs) return { id: 'P', status: 'crit', value: `surveillance à la minute : dernier passage il y a ${fmtDuration(ageR)} (${fmtUtc(tr)})` };
+      return { id: 'P', status: 'ok', value: `surveillance à la minute : dernier passage ${fmtUtc(tr)}`, health: body };
+    }
     if (!s.actif) {
       // Surveillance du cockpit éteinte VOLONTAIREMENT (SURVEILLANCE_SITE_ACTIVE=false, mulklick.ch étant statique) :
       // plus une panne. Le secours fait alors LUI-MÊME les contrôles (mulklick.ch et MAKLOR) à chaque passage :

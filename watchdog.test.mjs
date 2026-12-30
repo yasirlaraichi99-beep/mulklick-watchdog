@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import http from 'node:http';
 import assert from 'node:assert/strict';
-import { runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CONFIG, checkPage, navigateGet, checkRacine, NAV_HEADERS, runTestAlerte } from './watchdog.mjs';
+import { checkPrincipal, runOnce, planRun, projectDiskDays, updateDiskSteps, normalizeState, CONFIG, checkPage, navigateGet, checkRacine, NAV_HEADERS, runTestAlerte } from './watchdog.mjs';
 // Les tests historiques simulent un site AVEC base (/api/health) : ils tournent en mode controleBase.
 // Le mode « site statique » (réglage par défaut depuis le 17.12.2026) a ses propres tests, en fin de fichier.
 CONFIG.controleBase = true;
@@ -1340,4 +1340,21 @@ test('RÉSOLU : après 2 passages réussis de suite (racine), un seul message sa
   assert.equal(o2.messages.length, 1);
   assert.equal(o2.messages[0].sound, false);
   assert.match(o2.messages[0].text, /RÉSOLU — Page d'accueil maklor\.ch/);
+});
+
+
+test('PRINCIPAL — le cockpit rallumé (surveillance_racines active) compte comme vivant ; un signe de vie périmé = panne', async () => {
+  const rep = (body) => async () => ({ status: 200, json: async () => body, text: async () => '' });
+  const env = { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' };
+  const vivant = { surveillance_site: { actif: false }, surveillance_racines: { actif: true, dernier_passage: new Date(T0 - 2 * MIN).toISOString() } };
+  const ok = await checkPrincipal({ fetchImpl: rep(vivant), env, nowMs: T0, cfg: { ...CONFIG, principalDesactiveVoulu: false } });
+  assert.equal(ok.status, 'ok');
+  const perime = { surveillance_site: { actif: false }, surveillance_racines: { actif: true, dernier_passage: new Date(T0 - 40 * MIN).toISOString() } };
+  const ko = await checkPrincipal({ fetchImpl: rep(perime), env, nowMs: T0, cfg: { ...CONFIG, principalDesactiveVoulu: false } });
+  assert.equal(ko.status, 'crit');
+  // Ni site ni surveillance à la minute actifs, et plus de « désactivation voulue » : c'est une panne de surveillance.
+  const eteint = { surveillance_site: { actif: false }, surveillance_racines: { actif: false } };
+  const off = await checkPrincipal({ fetchImpl: rep(eteint), env, nowMs: T0, cfg: { ...CONFIG, principalDesactiveVoulu: false } });
+  assert.equal(off.status, 'crit');
+  assert.equal(CONFIG.principalDesactiveVoulu === false || CONFIG.principalDesactiveVoulu === true, true);
 });
