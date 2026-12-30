@@ -117,7 +117,15 @@ export const CONFIG = {
 
   // ── Communication ──
   confirmRuns: 2, // anomalie « confirmée » : vue 2 passages de suite avant un message IMPORTANT
-  resolveAfterOkMs: HOUR, // clôture après 1 h de retour à la normale continu (pas de yo-yo)
+  resolveAfterOkMs: HOUR, // ancien réglage (clôture après 1 h) : gardé pour mémoire, remplacé par resolveAfterOkRuns
+  // 30.12.2026 : « RÉSOLU » après 2 passages réussis de suite (au lieu d'1 h). Le message ne dit « résolu »
+  // qu'après deux contrôles complets réussis (3 essais chacun), donc pas sur un seul bon passage.
+  resolveAfterOkRuns: 2,
+  // Alertes déjà données par le cockpit (30.12.2026) : le relais lit la référence « réf. <clé> » dans les messages qu'il
+  // livre pour la boîte ; il ne double pas un message de même clé reçu depuis moins de ce délai.
+  cockpitCleValideMs: 24 * HOUR,
+  // Anti yo-yo : un incident qui REVIENT moins de 6 h après son « RÉSOLU » se résout, lui, seulement après 1 h de retour à la normale.
+  yoyoFenetreMs: 6 * HOUR,
   runEveryMs: 10 * MIN,
   gapImportantMs: 2 * HOUR, // watchdog arrêté plus de 2 h : message IMPORTANT à la reprise
 
@@ -508,6 +516,8 @@ function freshState() {
     lastRunAt: null,
     diskSteps: {},
     heartbeatFails: 0,
+    cockpitCle: {},
+    resoluLe: {},
   };
 }
 
@@ -522,7 +532,7 @@ export function normalizeState(prev) {
   if (prev === null || prev === undefined) return freshState();
   if (!isObj(prev) || prev.version !== 2) return freshState();
   const s = structuredClone(prev);
-  for (const k of ['incidents', 'pending', 'diskSteps']) if (!isObj(s[k])) s[k] = {};
+  for (const k of ['incidents', 'pending', 'diskSteps', 'cockpitCle', 'resoluLe']) if (!isObj(s[k])) s[k] = {};
   for (const k of ['period', 'sound', 'closed', 'lastWeeklyKey']) delete s[k];
   for (const k of ['incidents', 'pending']) for (const key of Object.keys(s[k])) if (!isKnownKey(key)) delete s[k][key];
   if (typeof s.lastRunAt !== 'number') s.lastRunAt = null;
@@ -606,7 +616,7 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
   if (!m1) unmeasured.add('maklor_api');
   else if (m1.status === 'crit') {
     out.push({
-      key: 'maklor_api', level: 'urgent', panne: true, symptom: m1.value,
+      key: 'maklor_api', level: 'urgent', panne: true, confirm: Boolean(p && p.status === 'ok'), symptom: m1.value,
       what: `L'API de MAKLOR ne répond plus correctement (${m1.value}).`,
       gravity: 'les clients ne peuvent plus utiliser MAKLOR : connexion et cockpit en panne.',
     });
@@ -615,11 +625,15 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
   else if (m2.status === 'crit') {
     out.push({
       // 30.12.2026 : la connexion des clients en panne est URGENT, avec son, comme l'API.
-      key: 'maklor_connexion', level: 'urgent', panne: true, symptom: m2.value,
+      key: 'maklor_connexion', level: 'urgent', panne: true, confirm: Boolean(p && p.status === 'ok'), symptom: m2.value,
       what: `La page de connexion de MAKLOR ne répond plus correctement (${m2.value}).`,
       gravity: 'les clients risquent de ne plus pouvoir ouvrir leur espace.',
     });
   }
+  // Cockpit vivant ET actif : il surveille aussi les accueils et MAKLOR, et ses messages arrivent par la boîte. Le relais
+  // contrôle quand même (contre-épreuve), mais attend un 2e passage raté avant d'ouvrir, pour laisser au cockpit le temps
+  // de parler ; et il ne double jamais un message dont la boîte lui a livré la référence (voir planRun).
+  const partage = Boolean(p && p.status === 'ok');
   // Pages d'accueil (vues comme un navigateur) : URGENT dès le premier passage (les 3 essais ont déjà eu lieu).
   const racinesMesurees = new Set();
   for (const r of results) {
@@ -628,7 +642,7 @@ export function deriveIncidents(results, state, nowMs, cfg = CONFIG) {
     racinesMesurees.add(key);
     if (r.status === 'crit') {
       out.push({
-        key, level: 'urgent', panne: true, symptom: r.value,
+        key, level: 'urgent', panne: true, confirm: partage, symptom: r.value,
         what: `La page d'accueil ${r.host} ne s'ouvre plus correctement dans un navigateur (${r.value}).`,
         gravity: 'les visiteurs voient une erreur en arrivant sur le site.',
       });
@@ -793,6 +807,19 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
   // 2) Projection du disque.
   if (by.D && typeof by.D.pct === 'number') s.diskSteps = updateDiskSteps(s.diskSteps, by.D.pct, nowMs);
 
+  // 2 bis) Références d'incidents que le cockpit vient de livrer par la boîte : le relais ne les double pas.
+  s.cockpitCle = s.cockpitCle ?? {};
+  const kRes = by.K;
+  if (kRes && Array.isArray(kRes.refs)) {
+    for (const r of kRes.refs) {
+      if (r.resolu) delete s.cockpitCle[r.key];
+      else s.cockpitCle[r.key] = nowMs;
+    }
+  }
+  for (const [k, t] of Object.entries(s.cockpitCle)) if (nowMs - t > cfg.cockpitCleValideMs) delete s.cockpitCle[k];
+  s.resoluLe = s.resoluLe ?? {};
+  for (const [k, t] of Object.entries(s.resoluLe)) if (nowMs - t > cfg.yoyoFenetreMs) delete s.resoluLe[k];
+
   // 3) Incidents : UN message d'ouverture, jamais de rappel. Seule exception : un risque IMPORTANT
   // devenu une vraie panne donne UN message URGENT. Une baisse de niveau ne dit rien.
   const { incidents, unmeasured } = deriveIncidents(results, s, nowMs, cfg);
@@ -807,9 +834,19 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
       pend.seen += 1;
       s.pending[inc.key] = pend;
       if (pend.seen < (inc.confirm ? cfg.confirmRuns : 1)) continue;
+      if (s.cockpitCle[inc.key] !== undefined) {
+        // Le cockpit a déjà donné cette alerte : le relais la suit sans message (et sans « résolu » : c'est le cockpit qui le dit).
+        s.incidents[inc.key] = {
+          level: inc.level, panne: inc.panne, openedAt: pend.first, notifiedAt: nowMs, okSince: null,
+          symptom: inc.symptom ?? null, pct: inc.pct, reminders: 0, muet: true, okRuns: 0,
+        };
+        delete s.pending[inc.key];
+        continue;
+      }
       const record = {
         level: inc.level, panne: inc.panne, openedAt: pend.first, notifiedAt: nowMs, okSince: null,
         symptom: inc.symptom ?? null, pct: inc.pct, reminders: 0,
+        ...(s.resoluLe[inc.key] !== undefined ? { yoyo: true } : {}),
       };
       msgs.push({
         text: incidentText(inc, pend.first), sound: inc.level === 'urgent', panne: inc.panne, key: inc.key,
@@ -821,9 +858,11 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
       continue;
     }
     prev.okSince = null;
+    prev.okRuns = 0;
     prev.panne = inc.panne;
     if (inc.pct !== undefined) prev.pct = inc.pct;
     if (inc.symptom) prev.symptom = inc.symptom; // dernier symptôme mesuré : la cause du message « résolu »
+    if (prev.muet) continue; // suivi sans message : le cockpit parle
     if (inc.level === 'urgent' && prev.level !== 'urgent') {
       msgs.push({
         text: incidentText(inc, prev.openedAt), sound: true, panne: inc.panne, key: inc.key,
@@ -848,11 +887,14 @@ export function planRun(prevState, results, nowMs, env = {}, cfg = CONFIG) {
   for (const [key, prev] of Object.entries(s.incidents)) {
     if (current.has(key) || unmeasured.has(key)) continue;
     if (prev.okSince === null || prev.okSince === undefined) prev.okSince = nowMs;
-    if (nowMs - prev.okSince >= cfg.resolveAfterOkMs) {
+    prev.okRuns = (typeof prev.okRuns === 'number' ? prev.okRuns : 0) + 1;
+    const resolu = prev.yoyo ? nowMs - prev.okSince >= cfg.resolveAfterOkMs : prev.okRuns >= cfg.resolveAfterOkRuns;
+    if (resolu) {
+      if (prev.muet) { delete s.incidents[key]; continue; }
       const { okSince, openedAt, symptom } = prev;
       msgs.push({
         text: closeText(key, okSince, openedAt, symptom), sound: false, panne: false, key,
-        commit: (st) => { delete st.incidents[key]; },
+        commit: (st) => { delete st.incidents[key]; st.resoluLe = st.resoluLe ?? {}; st.resoluLe[key] = nowMs; },
       });
     }
   }
@@ -901,16 +943,27 @@ async function pingHeartbeat(fetchImpl, url, ok) {
 
 // ───────────────────────────── orchestration ─────────────────────────────
 
+/**
+ * Contrôles que le relais fait TOUJOURS lui-même, cockpit vivant ou non (30.12.2026) : accueils des 5 sites vus comme un
+ * navigateur, API et connexion MAKLOR. Le cockpit les fait aussi ; le relais est la contre-épreuve indépendante.
+ */
+export async function runIndependants({ fetchImpl, sleep, cfg = CONFIG, navImpl = navigateGet }) {
+  const [racines, maklor] = await Promise.all([
+    cfg.controleRacines ? checkRacines({ navImpl, sleep, cfg }) : [],
+    cfg.controleMaklor ? checkMaklor({ fetchImpl, sleep, cfg }) : [],
+  ]);
+  return [...maklor, ...racines];
+}
+
 export async function runChecks({ fetchImpl, sleep, cfg = CONFIG, navImpl = navigateGet }) {
-  const [a, b, racines] = await Promise.all([
+  const [a, b, independants] = await Promise.all([
     checkHealth({ fetchImpl, sleep, cfg }),
     checkPage({ fetchImpl, sleep, cfg }),
-    cfg.controleRacines ? checkRacines({ navImpl, sleep, cfg }) : [],
+    runIndependants({ fetchImpl, sleep, cfg, navImpl }),
   ]);
   const c = checkFreshness(a, cfg);
   const d = checkDisk(a, cfg);
-  const maklor = cfg.controleMaklor ? await checkMaklor({ fetchImpl, sleep, cfg }) : [];
-  return [a, b, c, d, ...maklor, ...racines];
+  return [a, b, c, d, ...independants];
 }
 
 /**
@@ -1044,6 +1097,7 @@ export async function releverBoite({ fetchImpl, env, log = console.log, cfg = CO
     .sort((x, y) => x.id - y.id)
     .slice(0, cfg.boiteMaxParPassage);
   const livres = [];
+  const refs = [];
   let failed = false;
   for (const m of valides) {
     try {
@@ -1054,6 +1108,10 @@ export async function releverBoite({ fetchImpl, env, log = console.log, cfg = CO
       break;
     }
     livres.push(m.id);
+    // Référence d'incident du cockpit (« réf. racine:mulklick.ch ») : gardée pour ne pas doubler ce message.
+    for (const mm of m.texte.matchAll(/réf\.\s*([A-Za-z0-9_:.\-]+)/g)) {
+      refs.push({ key: mm[1], resolu: /RÉSOLU|🟢/.test(m.texte) });
+    }
   }
 
   // 4) Acquittement des seuls messages partis.
@@ -1078,7 +1136,7 @@ export async function releverBoite({ fetchImpl, env, log = console.log, cfg = CO
   }
   log(`Boîte : ${data.messages.length} relevé(s), ${livres.length} livré(s), ${acquittes} acquitté(s)${ackOk ? '' : ' (acquittement refusé)'}`);
   if (!ackOk) return { ...boiteErreur('acquittement refusé : les messages seront relivrés'), delivered: livres.length, failed };
-  return { id: 'K', status: 'ok', kind: 'lu', value: `${data.messages.length} relevé(s), ${livres.length} livré(s), ${acquittes} acquitté(s)`, delivered: livres.length, failed };
+  return { id: 'K', status: 'ok', kind: 'lu', value: `${data.messages.length} relevé(s), ${livres.length} livré(s), ${acquittes} acquitté(s)`, delivered: livres.length, failed, refs };
 }
 
 /** Boîte non relevée ce passage, alors que /health dit que son plus ancien message attend depuis trop longtemps. */
@@ -1115,7 +1173,12 @@ export async function runOnce({ fetchImpl, sleep = realSleep, env, prevState, no
       // Surveillance du cockpit éteinte (p.status === 'off') : le cockpit ne fait PLUS les contrôles, le secours les fait.
       if (repli || p.status === 'off') {
         results.push(...(await runChecks({ fetchImpl, sleep, cfg, navImpl })));
-      } else if (prevState && prevState.version === 2) {
+      } else {
+        // Cockpit vivant et actif : il fait les contrôles du site (A à D) ; le relais refait quand même, seul et sans
+        // doubler ses messages, les accueils et MAKLOR.
+        results.push(...(await runIndependants({ fetchImpl, sleep, cfg, navImpl })));
+      }
+      if (!(repli || p.status === 'off') && prevState && prevState.version === 2) {
         // Le cockpit fait les contrôles du site. Le secours se tait et lui passe la main
         // (ses propres incidents du site sont oubliés sans message : le cockpit a les siens).
         prevState = structuredClone(prevState);

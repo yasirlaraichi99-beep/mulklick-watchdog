@@ -310,11 +310,11 @@ test('disque illisible pendant une alerte disque : pas de faux « s’améliore 
   assert.equal(back.calls.telegram.filter((m) => !m.silent).length, 0, 'pas de nouvelle alerte sonore pour le même 95 %');
 });
 
-test('résolution : UN message RÉSOLU sans son après 1 h de retour à la normale, avec durée ET cause (dernier symptôme mesuré)', async () => {
+test('résolution : UN message RÉSOLU sans son après 2 passages réussis de suite (30.12.2026), avec durée ET cause (dernier symptôme mesuré)', async () => {
   const r1 = await run(DOWN);
-  const s = await simulate({ start: T0 + 10 * MIN, runs: 7, prevState: r1.state });
+  const s = await simulate({ start: T0 + 10 * MIN, runs: 4, prevState: r1.state });
   assert.equal(s.sent.length, 1);
-  assert.equal(s.sent[0].i, 6, 'clos au 7e passage normal (1 h)');
+  assert.equal(s.sent[0].i, 1, 'clos au 2e passage normal de suite');
   assert.equal(s.sent[0].silent, true);
   assert.equal(
     s.sent[0].text,
@@ -337,7 +337,7 @@ test('résolution d’un incident IMPORTANT : même format, cause = dernier symp
 
 test('résolution sans symptôme enregistré : « non identifiée par la surveillance »', () => {
   const prev = {
-    version: 2, incidents: { site: { level: 'important', panne: false, openedAt: T0, notifiedAt: T0, okSince: T0 + 10 * MIN } },
+    version: 2, incidents: { site: { level: 'important', panne: false, openedAt: T0, notifiedAt: T0, okSince: T0 + 10 * MIN, okRuns: 1 } },
     pending: {}, diskSteps: {}, lastRunAt: T0 + 60 * MIN, heartbeatFails: 0,
   };
   const results = [{ id: 'A', status: 'ok', value: 'ok', health: {} }, { id: 'B', status: 'ok', value: 'ok' }, { id: 'C', status: 'ok', value: 'ok' }, { id: 'D', status: 'ok', value: 'ok', level: 'ok', pct: 50 }];
@@ -508,22 +508,22 @@ test('BANC — panne en yo-yo pendant 3 h (KO/OK à chaque passage) : 1 sonore +
   assert.equal(s.silent.length, 1);
 });
 
-test('BANC — yo-yo KO, OK, OK pendant 24 h : 2 sonores (ouverture + rappel de 6 h) + 1 silencieux (et non 48 + 48)', async () => {
+test('BANC — yo-yo KO, OK, OK pendant 24 h : 3 sonores (ouverture, retour, rappel de 6 h) + 2 silencieux (et non 48 + 48) — RÉSOLU après 2 passages, anti yo-yo après le 1er', async () => {
   const s = await simulate({ start: T0, runs: 144 + 7, site: (i) => (i < 144 && i % 3 === 0 ? DOWN : {}) });
-  assert.equal(s.sound.length, 2);
-  assert.equal(s.silent.length, 1);
+  assert.equal(s.sound.length, 3);
+  assert.equal(s.silent.length, 2);
 });
 
-test('BANC — yo-yo page vide un passage sur trois pendant 24 h : 2 sonores (ouverture + rappel de 6 h) + 1 silencieux', async () => {
+test('BANC — yo-yo page vide un passage sur trois pendant 24 h : 3 sonores + 2 silencieux', async () => {
   const s = await simulate({ start: T0, runs: 144 + 7, site: (i) => (i < 144 && i % 3 === 0 ? { pageHtml: EMPTY_HTML } : {}) });
-  assert.equal(s.sound.length, 2);
-  assert.equal(s.silent.length, 1);
+  assert.equal(s.sound.length, 3);
+  assert.equal(s.silent.length, 2);
 });
 
-test('BANC — anomalie importante en yo-yo (2 mauvais, 2 bons) pendant 24 h : 2 silencieux (et non 72)', async () => {
+test('BANC — anomalie importante en yo-yo (2 mauvais, 2 bons) pendant 24 h : 4 silencieux (et non 72)', async () => {
   const s = await simulate({ start: T0, runs: 144 + 7, site: (i) => (i < 144 && i % 4 < 2 ? { pageHtml: PARTIAL_HTML } : {}) });
   assert.equal(s.sound.length, 0);
-  assert.equal(s.silent.length, 2);
+  assert.equal(s.silent.length, 4);
 });
 
 test('BANC — scraper en retard 3 jours puis reparti : 0 sonore, 2 silencieux (ouverture + RÉSOLU)', async () => {
@@ -1104,11 +1104,13 @@ test('P désactivée voulue + MAKLOR en panne : le message URGENT part quand mê
   assert.match(r.sent[0].text, /URGENT — L'API de MAKLOR/);
 });
 
-test('cockpit vivant avec surveillance active : il garde la main, le secours ne contrôle pas MAKLOR', async () => {
+test('cockpit vivant avec surveillance active : le secours contrôle TOUJOURS MAKLOR (30.12.2026) mais sans message quand tout va bien', async () => {
   const actif = { status: 'ok', surveillance_site: { actif: true, dernier_passage: new Date(T0 - MIN).toISOString() } };
   const r = await passage({ principal: actif }, { env: { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' } });
   assert.equal(r.byId.P.status, 'ok');
-  assert.equal(r.calls.maklor.length, 0);
+  assert.ok(r.calls.maklor.length > 0, 'le secours refait les contrôles MAKLOR lui-même');
+  assert.equal(r.byId.M1.status, 'ok');
+  assert.equal(r.sent.length, 0);
 });
 
 
@@ -1281,4 +1283,61 @@ test('TEST D\'ALERTE — une fausse panne avec son, puis son RÉSOLU sans son, m
   assert.equal(telegram[0].silent, false);
   assert.match(telegram[1].text, /RÉSOLU — TEST/);
   assert.equal(telegram[1].silent, true);
+});
+
+
+// ───────────────────────────── 30.12.2026 : relais toujours actif, sans doubler le cockpit ─────────────────────────────
+const crit = (host) => ({ id: `R_${host}`, host, status: 'crit', value: 'HTTP 404 (200 attendu en navigateur)' });
+const ok = (host) => ({ id: `R_${host}`, host, status: 'ok', value: 'ok' });
+const COCKPIT_OK = { id: 'P', status: 'ok', value: 'vivant' };
+const ENV_SECOURS = { PRINCIPAL_HEALTH_URL: 'https://cockpit.example/health' };
+
+test('RELAIS TOUJOURS ACTIF — cockpit vivant, accueil en panne, cockpit muet : le relais attend un 2e passage puis alerte (URGENT avec son)', () => {
+  const p1 = planRun(null, [COCKPIT_OK, crit('mulklick.ch')], T0, ENV_SECOURS);
+  assert.equal(p1.messages.length, 0, 'un 1er passage raté laisse au cockpit le temps de parler');
+  const p2 = planRun(p1.state, [COCKPIT_OK, crit('mulklick.ch')], T0 + 10 * MIN, ENV_SECOURS);
+  assert.equal(p2.messages.length, 1);
+  assert.equal(p2.messages[0].sound, true);
+  assert.match(p2.messages[0].text, /URGENT/);
+});
+
+test('RELAIS TOUJOURS ACTIF — cockpit mort ou surveillance coupée : alerte dès le 1er passage (aucune attente)', () => {
+  const off = { id: 'P', status: 'off', value: 'surveillance du cockpit éteinte voulue' };
+  const p1 = planRun(null, [off, crit('mulklick.ch')], T0, ENV_SECOURS);
+  assert.equal(p1.messages.length, 1);
+  assert.equal(p1.messages[0].sound, true);
+});
+
+test('RELAIS TOUJOURS ACTIF — le cockpit a déjà alerté (réf. livrée par la boîte) : le relais ne double pas, ni l\'alerte ni le RÉSOLU', () => {
+  const K = { id: 'K', status: 'ok', kind: 'lu', value: 'x', delivered: 1, failed: false, refs: [{ key: 'racine:mulklick.ch', resolu: false }] };
+  const p1 = planRun(null, [COCKPIT_OK, K, crit('mulklick.ch')], T0, ENV_SECOURS);
+  const p2 = planRun(p1.state, [COCKPIT_OK, crit('mulklick.ch')], T0 + 10 * MIN, ENV_SECOURS);
+  assert.equal(p1.messages.length + p2.messages.length, 0, 'aucun message du relais');
+  assert.equal(p2.state.incidents['racine:mulklick.ch'].muet, true, 'suivi en silence');
+  // Retour à la normale : 2 passages réussis, et le relais ne dit rien (le cockpit dit « résolu »).
+  const o1 = planRun(p2.state, [COCKPIT_OK, ok('mulklick.ch')], T0 + 20 * MIN, ENV_SECOURS);
+  const o2 = planRun(o1.state, [COCKPIT_OK, ok('mulklick.ch')], T0 + 30 * MIN, ENV_SECOURS);
+  assert.equal(o1.messages.length + o2.messages.length, 0);
+  assert.equal(o2.state.incidents['racine:mulklick.ch'], undefined, 'incident silencieux clos');
+});
+
+test('RELAIS TOUJOURS ACTIF — une autre adresse, non annoncée par le cockpit, est quand même alertée', () => {
+  const K = { id: 'K', status: 'ok', kind: 'lu', value: 'x', delivered: 1, failed: false, refs: [{ key: 'racine:mulklick.ch', resolu: false }] };
+  const r = [COCKPIT_OK, K, crit('mulklick.ch'), crit('maklor.ch')];
+  const p1 = planRun(null, r, T0, ENV_SECOURS);
+  const p2 = planRun(p1.state, [COCKPIT_OK, crit('mulklick.ch'), crit('maklor.ch')], T0 + 10 * MIN, ENV_SECOURS);
+  assert.equal(p2.messages.length, 1);
+  assert.match(p2.messages[0].text, /maklor\.ch/);
+});
+
+test('RÉSOLU : après 2 passages réussis de suite (racine), un seul message sans son', () => {
+  const off = { id: 'P', status: 'off', value: 'x' };
+  const p1 = planRun(null, [off, crit('maklor.ch')], T0, ENV_SECOURS);
+  for (const m of p1.messages) m.commit(p1.state); // le message d'ouverture est parti
+  const o1 = planRun(p1.state, [off, ok('maklor.ch')], T0 + 10 * MIN, ENV_SECOURS);
+  assert.equal(o1.messages.length, 0, 'un seul bon passage ne suffit pas');
+  const o2 = planRun(o1.state, [off, ok('maklor.ch')], T0 + 20 * MIN, ENV_SECOURS);
+  assert.equal(o2.messages.length, 1);
+  assert.equal(o2.messages[0].sound, false);
+  assert.match(o2.messages[0].text, /RÉSOLU — Page d'accueil maklor\.ch/);
 });
