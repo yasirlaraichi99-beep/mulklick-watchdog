@@ -1358,3 +1358,38 @@ test('PRINCIPAL — le cockpit rallumé (surveillance_racines active) compte com
   assert.equal(off.status, 'crit');
   assert.equal(CONFIG.principalDesactiveVoulu === false || CONFIG.principalDesactiveVoulu === true, true);
 });
+
+// ───────────── 30.12.2026 : « déjà livré » (le cockpit a envoyé lui-même par « Mulklick Alertes ») ─────────────
+
+const dl = (id, texte, sonner = true) => ({ ...bx(id, texte, sonner), deja_livre: true });
+
+test('DÉJÀ LIVRÉ — envoi direct du cockpit réussi : le relais ne renvoie rien, acquitte, et garde la réf.', async () => {
+  const texte = '🔴 URGENT — mulklick.ch\nréf. racine:mulklick.ch';
+  const r = await runBoite({ boite: boiteOk([dl(7, texte)]) });
+  assert.equal(r.calls.telegram.length, 0, 'AUCUN second message');
+  assert.deepEqual(r.seen.acks, [{ boot: 'a1b2c3d4', ids: [7] }], 'acquitté : il ne reviendra pas');
+  assert.ok(r.logs.some((l) => /1 déjà livré\(s\) par le cockpit \(non renvoyés\)/.test(l)));
+  assert.match(JSON.stringify(r.state), /racine:mulklick\.ch/, 'la réf. est gardée pour ne pas doubler l\'alerte');
+  assert.equal(r.exitCode, 0);
+});
+
+test('DÉJÀ LIVRÉ — envoi direct en échec (ancien format, sans le champ) : UN seul message, par le relais', async () => {
+  const r = await runBoite({ boite: boiteOk([bx(8, '🔴 URGENT\nréf. racine:mulklick.ch', true)]) });
+  assert.equal(r.calls.telegram.length, 1);
+  assert.deepEqual(r.seen.acks, [{ boot: 'a1b2c3d4', ids: [8] }]);
+});
+
+test('DÉJÀ LIVRÉ — autre bot (champ absent ou faux) : UN seul message, par le relais ; mélange ancien + nouveau format', async () => {
+  const r = await runBoite({ boite: boiteOk([
+    { ...bx(1, 'autre bot', true), deja_livre: false },
+    dl(2, 'déjà parti'),
+    bx(3, 'ancien format', false),
+  ]) });
+  assert.deepEqual(r.calls.telegram.map((m) => m.text), ['autre bot', 'ancien format']);
+  assert.deepEqual(r.seen.acks, [{ boot: 'a1b2c3d4', ids: [1, 2, 3] }]);
+});
+
+test('DÉJÀ LIVRÉ — « 1 » ou « true » en texte n\'est pas accepté : seul le booléen vrai compte (jamais perdre une alerte)', async () => {
+  const r = await runBoite({ boite: boiteOk([{ ...bx(5, 'a', true), deja_livre: 'true' }, { ...bx(6, 'b', true), deja_livre: 1 }]) });
+  assert.equal(r.calls.telegram.length, 2);
+});
