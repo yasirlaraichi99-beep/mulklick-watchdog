@@ -56,7 +56,9 @@ const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 
 export const CONFIG = {
-  siteBase: 'https://www.mulklick.ch',
+  // 31.12.2026 : le site de la société est www.mulklick.com (mulklick.com y redirige ; mulklick.ch et www.mulklick.ch aussi, puis
+  // mulklick.ch servira un AUTRE site). À FUSIONNER SEULEMENT APRÈS la bascule : avant, .com répond 404 et ce secours alerterait pour rien.
+  siteBase: 'https://www.mulklick.com',
   healthPath: '/api/health',
   // 17.12.2026 : mulklick.ch est un site 100 % statique (le Worker n'a plus de base : /api/health
   // répond 503 db_ok=false tout de suite, DATABASE_URL absente). Le contrôle A ne lit donc plus
@@ -81,6 +83,8 @@ export const CONFIG = {
   // « cors »), redirections suivies : 200 final ET texte de la marque dans la page, sinon URGENT avec son.
   controleRacines: true,
   racines: [
+    { host: 'www.mulklick.com', url: 'https://www.mulklick.com/', marque: 'mulklick' },
+    { host: 'mulklick.com', url: 'https://mulklick.com/', marque: 'mulklick' },
     { host: 'mulklick.ch', url: 'https://mulklick.ch/', marque: 'mulklick' },
     { host: 'www.mulklick.ch', url: 'https://www.mulklick.ch/', marque: 'mulklick' },
     { host: 'maklor.ch', url: 'https://maklor.ch/', marque: 'maklor' },

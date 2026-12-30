@@ -136,7 +136,7 @@ message « résolu » avec la durée et la cause. Jamais de répétition. »
 
 ## Pages d'accueil vues comme un navigateur (30.12.2026)
 - mulklick.ch/ a répondu 404 aux navigateurs du 12 au 30.12 sans alerte : l'ancien contrôle n'envoyait pas `Sec-Fetch-Mode: navigate`, le Worker voyait un robot (307).
-- Chaque passage lit `/` de mulklick.ch, www.mulklick.ch, maklor.ch, www.maklor.ch et mulklick-renov.ch avec les en-têtes d'un navigateur (`node:https`, car le `fetch` de Node remplace `navigate` par `cors`), redirections suivies : HTTP 200 final ET texte de la marque dans la page, 3 essais espacés de 20 s. Sinon : 🔴 URGENT avec son, un message par adresse, clé d'incident `racine:<adresse>`.
+- Chaque passage lit `/` de www.mulklick.com, mulklick.com, mulklick.ch, www.mulklick.ch, maklor.ch, www.maklor.ch et mulklick-renov.ch avec les en-têtes d'un navigateur (`node:https`, car le `fetch` de Node remplace `navigate` par `cors`), redirections suivies : HTTP 200 final ET texte de la marque dans la page, 3 essais espacés de 20 s. Sinon : 🔴 URGENT avec son, un message par adresse, clé d'incident `racine:<adresse>`.
 - La page de connexion MAKLOR en panne est aussi URGENT avec son (avant : IMPORTANT).
 - Tests : `watchdog.test.mjs` (serveur local qui prouve l'en-tête reçu et rejoue la panne : 404 en navigateur, 307 sinon).
 - Preuve de chaîne : workflow « Test d'alerte (à la main seulement) » (`test-alerte.yml`) : fausse panne « TEST » avec son, puis « RÉSOLU » sans son. Jamais lancé par le cron.
